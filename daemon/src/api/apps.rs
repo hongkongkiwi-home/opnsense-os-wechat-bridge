@@ -71,7 +71,9 @@ impl AppStore {
     }
 
     fn persist(&self, apps: &[FacadeApp]) -> std::io::Result<()> {
-        crate::store::atomic_write(&self.path, &serde_json::to_vec(apps)?, false)
+        // fsync: a minted token lost to a crash would be unrecoverable
+        // (returned exactly once) — durability beats the extra ms here.
+        crate::store::atomic_write(&self.path, &serde_json::to_vec(apps)?, true)
     }
 
     /// Register an app: validate the name, mint a 32-hex token, persist.
@@ -151,14 +153,33 @@ pub async fn create(State(state): State<SharedState>, Json(body): Json<serde_jso
         return err_resp(StatusCode::SERVICE_UNAVAILABLE, "not logged in");
     };
     match state.apps.create(name) {
-        Ok(app) => Json(json!({
-            "ok": true,
-            "name": app.name,
-            "base_url": format!("http://{}", state.cfg.listen),
-            "account_id": engine.account_id,
-            "token": app.token,
-        }))
-        .into_response(),
+        Ok(app) => {
+            // Wildcard listen (0.0.0.0/::) is not a usable client address:
+            // render the docs' <router> placeholder and hint at it.
+            let listen = state.cfg.listen;
+            let (base_url, hint) = if listen.ip().is_unspecified() {
+                (
+                    format!("http://<router>:{}", listen.port()),
+                    Some(format!(
+                        "daemon listens on {listen}; replace <router> with \
+                         the address clients use to reach it"
+                    )),
+                )
+            } else {
+                (format!("http://{listen}"), None)
+            };
+            let mut body = json!({
+                "ok": true,
+                "name": app.name,
+                "base_url": base_url,
+                "account_id": engine.account_id,
+                "token": app.token,
+            });
+            if let Some(hint) = hint {
+                body["hint"] = json!(hint);
+            }
+            Json(body).into_response()
+        }
         Err(CreateError::BadName) => err_resp(
             StatusCode::BAD_REQUEST,
             "name must match [A-Za-z0-9_-]{1,32}",
@@ -226,8 +247,13 @@ mod tests {
         assert_eq!(v["name"], "hermes");
         assert_eq!(v["account_id"], "acct@im.wechat");
         // base_url derives from the configured listen address (§Task 6.1),
-        // not the ephemeral test port.
-        assert_eq!(v["base_url"], "http://0.0.0.0:9511");
+        // not the ephemeral test port. The test config listens on the
+        // wildcard 0.0.0.0 → the docs' <router> placeholder + a hint.
+        assert_eq!(v["base_url"], "http://<router>:9511");
+        assert!(v["hint"]
+            .as_str()
+            .unwrap_or("")
+            .contains("replace <router>"));
         let token = v["token"].as_str().expect("token").to_string();
         assert_eq!(token.len(), 32);
         assert!(token.chars().all(|c| c.is_ascii_hexdigit()));

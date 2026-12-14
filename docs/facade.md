@@ -27,7 +27,9 @@ curl -s -X POST http://<router>:9511/api/v1/ilink/apps \
 ```
 
 - `base_url` — the address clients point at (derived from the daemon's
-  configured listen address).
+  configured listen address). A wildcard listen (`0.0.0.0`/`::`) renders as
+  `http://<router>:9511` with a `hint` field telling you to substitute the
+  router's LAN address.
 - `account_id` — the `ilink_user_id` of the logged-in WeChat account; this is
   the `userId`/`WEIXIN_ACCOUNT_ID` clients ask for.
 - `token` — shown exactly once. `GET /api/v1/ilink/apps` lists names and
@@ -38,9 +40,12 @@ Names match `[A-Za-z0-9_-]{1,32}`; duplicates answer HTTP 409.
 
 ## 2. Facade endpoints
 
-All `/ilink/*` routes accept `Authorization: Bearer <app token>` (the main
-API token also works) and sit behind the same CIDR allow-list as the REST
-API. Facade business errors answer HTTP 200/4xx/5xx with the upstream
+All `/ilink/*` routes accept `Authorization: Bearer <app token>` or
+`X-Api-Token: <app token>` (the main API token also works) and sit behind
+the same CIDR allow-list as the REST API. The facade gate is
+**header-only**: `?token=` is rejected (401) so app tokens never land in
+proxy logs — `/api/v1` still accepts `?token=`. Facade business errors
+answer HTTP 200/4xx/5xx with the upstream
 `ret`/`errmsg` envelope — check `ret` first.
 
 | Endpoint | Method | Behavior |
@@ -113,9 +118,11 @@ curl -s -X POST http://<router>:9511/ilink/bot/sendmessage \
       "base_info":{"channel_version":"2.2.0"}}'
 ```
 
-- `context_token` may be omitted — the bridge substitutes the freshest token
-  learned from inbound (kept client-side only if it matches a fresh record;
-  stale tokens are never forwarded).
+- `context_token` may be omitted — the bridge **always** substitutes the
+  freshest token learned from the target contact's record. A
+  client-supplied `context_token` is never read or forwarded; the
+  contact's fresh record wins unconditionally (stale tokens are never
+  sent upstream).
 - `client_id` is the **idempotency key**: re-posting the same `client_id`
   returns the original outcome without re-sending. Reuse it across retries
   of one logical send; never across different sends.
@@ -132,6 +139,15 @@ curl -s -X POST http://<router>:9511/ilink/bot/sendmessage \
     (unknown contact, media items, idempotency conflict, hard send failure)
     all answer `ret:-1`. `ret:-2` is reserved for throttle-shaped outcomes
     and is not produced by the facade.
+- **How reference clients read a buffered send** (`ret:0` without
+  `message_id`):
+
+  | Client | `ret:0` + no `message_id` |
+  |---|---|
+  | hermes | buffered **= success**; the entry sits in the bridge's pending queue |
+  | openclaw | success without an id — no retry, no error |
+  | muse | surfaced as a **visible SEND_FAILED**; the bridge still flushes the entry later (on the user's reply or `POST /api/v1/pull {"to":…}`), so a muse-side resend would duplicate |
+
 - **Never auto-retry an ambiguous send** (transport timeout): the bridge
   already implements the no-retry rule; clients should surface the failure.
 - Text only: `item_list` entries with non-text items answer

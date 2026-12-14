@@ -5,8 +5,10 @@
 //! sends from the journal/engine, never proxying client sessions.
 //!
 //! Mounting mirrors `/mcp`: the router sits OUTSIDE the global CIDR layer
-//! with its own auth middleware (Bearer = a facade app token or the main API
-//! token) and its own CIDR gate inheriting the global allow-list. Facade
+//! with its own auth middleware (header-only: `Authorization: Bearer` or
+//! `X-Api-Token` = a facade app token or the main API token — `?token=` is
+//! NOT accepted, keeping tokens out of proxy logs) and its own CIDR gate
+//! inheriting the global allow-list. Facade
 //! responses mirror the upstream wire shapes (`{ret, errmsg, …}`) so
 //! reference clients (hermes adapter.py, openclaw api.ts, muse ilink.py, acp)
 //! check `ret` and work unmodified.
@@ -80,7 +82,7 @@ async fn auth_layer(
     if !state.cfg.ip_allowed(peer.ip()) {
         return facade_err(StatusCode::FORBIDDEN, "forbidden");
     }
-    let caller = match auth::supplied_token(&req) {
+    let caller = match auth::supplied_token_headers(&req) {
         Some(t) if auth::ct_eq(&t, &state.token) => Some(Caller::Main),
         Some(t) => state.apps.find_by_token(&t).map(Caller::App),
         None => None,
@@ -162,7 +164,7 @@ pub async fn getupdates(
     let name = caller_name(&caller);
     let body = parse_body(&bytes);
     let sent_buf = body.get("get_updates_buf").and_then(Value::as_str);
-    let from_seq = match decode_buf(&state.token, &name, sent_buf) {
+    let mut from_seq = match decode_buf(&state.token, &name, sent_buf) {
         Some(seq) => seq,
         None if sent_buf.is_none() || sent_buf == Some("") => 0,
         None => {
@@ -173,6 +175,17 @@ pub async fn getupdates(
             0
         }
     };
+    // Clamp a cursor stranded past the journal head (e.g. after a
+    // whole-journal reset): unclamped, every message until the old seq is
+    // silently skipped — the client would see nothing forever.
+    let head = engine.journal.next_seq().saturating_sub(1);
+    if from_seq > head {
+        log::warn!(
+            "facade: caller '{name}' cursor seq {from_seq} is ahead of the \
+             journal head ({head}); clamping to the head"
+        );
+        from_seq = head;
+    }
 
     let (mut msgs, mut new_seq) = facade_msgs(&engine.journal, from_seq);
     if msgs.is_empty() {
@@ -761,6 +774,68 @@ mod tests {
         std::fs::remove_dir_all(dir).ok();
     }
 
+    /// §golden wire: a realistic upstream WeixinMessage raw (openclaw
+    /// types.ts `WeixinMessage`; api.test.ts:205-208 lossless u64
+    /// message_id) must survive getupdates for an app verbatim — EVERY
+    /// upstream key intact, only `seq` stamped on top, and the cursor in
+    /// `wbj1.<seq>.<8 hex>` form.
+    #[tokio::test]
+    async fn facade_getupdates_golden_preserves_upstream_keys() {
+        let (engine, _state, dir, addr, token, _fake) = facade_app().await;
+        let m = testutil::test_message("peer@im.wechat", "hello", u64::MAX);
+        let golden = json!({
+            "message_id": 18446744073709551615u64,
+            "from_user_id": "peer@im.wechat",
+            "to_user_id": "acct@im.wechat",
+            "client_id": "",
+            "create_time_ms": 1737000000000u64,
+            "update_time_ms": 1737000000000u64,
+            "delete_time_ms": 0,
+            "session_id": "SID123",
+            "group_id": "",
+            "message_type": 1,
+            "message_state": 2,
+            "item_list": [{
+                "type": 1,
+                "create_time_ms": 1737000000000u64,
+                "update_time_ms": 1737000000000u64,
+                "is_completed": true,
+                "msg_id": "7225000000000000001",
+                "text_item": {"text": "hello"},
+            }],
+            "context_token": "CTX",
+            "run_id": "",
+        });
+        let seq = engine
+            .journal
+            .append(&m, &golden)
+            .unwrap()
+            .expect("fresh id")
+            .seq;
+        let (s, v) = poll(addr, &token, None).await;
+        assert_eq!(s, 200);
+        let msgs = v["msgs"].as_array().unwrap();
+        assert_eq!(msgs.len(), 1);
+        let got = &msgs[0];
+        // Every upstream key survives verbatim (big u64 ids included —
+        // JSON numbers, never stringified or truncated).
+        for (k, expected) in golden.as_object().unwrap() {
+            assert_eq!(got.get(k), Some(expected), "key {k} must survive verbatim");
+        }
+        assert_eq!(got["seq"], seq, "journal seq stamped at top level");
+        // Cursor string format: wbj1.<seq>.<8 hex>.
+        let buf = v["get_updates_buf"].as_str().unwrap();
+        let (cur_seq, sig) = buf
+            .strip_prefix("wbj1.")
+            .expect("wbj1 prefix")
+            .split_once('.')
+            .expect("seq.sig split");
+        assert_eq!(cur_seq, seq.to_string());
+        assert_eq!(sig.len(), 8, "8-hex sig, got {sig}");
+        assert!(sig.chars().all(|c| c.is_ascii_hexdigit()), "sig {sig}");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
     #[tokio::test]
     async fn unknown_and_tampered_bufs_replay_from_seq_zero() {
         let (engine, _state, dir, addr, token, _fake) = facade_app().await;
@@ -782,6 +857,30 @@ mod tests {
         let foreign = mint_buf(TEST_TOKEN, "openclaw", 2);
         let (_s, f) = poll(addr, &token, Some(&foreign)).await;
         assert_eq!(f["msgs"].as_array().unwrap().len(), 2);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// A cursor stranded past the journal head (what a whole-journal reset
+    /// leaves behind) must clamp to the head — unclamped it would silently
+    /// skip every message until the old seq number came back around.
+    #[tokio::test]
+    async fn cursor_ahead_of_the_journal_head_is_clamped() {
+        let (engine, _state, dir, addr, token, _fake) = facade_app().await;
+        let seq1 = journal_append(&engine, "peer@im.wechat", "one", 1100);
+        assert_eq!(seq1, 1);
+        let stranded = mint_buf(TEST_TOKEN, "hermes", 9999);
+        let (s, v) = poll(addr, &token, Some(&stranded)).await;
+        assert_eq!(s, 200);
+        assert_eq!(v["msgs"].as_array().unwrap().len(), 0, "nothing past the head");
+        let buf = v["get_updates_buf"].as_str().unwrap().to_string();
+        assert!(buf.starts_with("wbj1.1."), "cursor clamped to the head: {buf}");
+        // The next message is delivered — no silent skip.
+        let seq2 = journal_append(&engine, "peer@im.wechat", "two", 1101);
+        assert_eq!(seq2, 2);
+        let (_s, v2) = poll(addr, &token, Some(&buf)).await;
+        let msgs = v2["msgs"].as_array().unwrap();
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0]["message_id"], 1101);
         std::fs::remove_dir_all(dir).ok();
     }
 
@@ -834,6 +933,21 @@ mod tests {
         let (s, v) = poll(addr, TEST_TOKEN, None).await;
         assert_eq!(s, 200);
         assert_eq!(v["ret"], 0);
+        // Header-only gate: `?token=` is NOT accepted on the facade (it
+        // would leak app tokens into proxy logs; /api/v1 keeps query
+        // parity). Even a VALID token in the query answers 401.
+        let client = TestClient::new(addr);
+        let resp = client
+            .send(
+                axum::http::Method::POST,
+                &format!("/ilink/bot/getupdates?token={TEST_TOKEN}"),
+                Vec::new(),
+                Some(Bytes::from("{}")),
+            )
+            .await;
+        assert_eq!(resp.status, 401);
+        let vq = resp.json();
+        assert_eq!(vq["ret"], -1);
         std::fs::remove_dir_all(dir).ok();
     }
 

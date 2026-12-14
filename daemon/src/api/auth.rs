@@ -37,9 +37,17 @@ pub async fn auth(State(state): State<SharedState>, req: Request, next: Next) ->
 }
 
 /// Token from `Authorization: Bearer <t>` | `X-Api-Token: <t>` | `?token=<t>`
-/// (first match wins; the header values win over the query string). Shared
-/// with the facade auth layer (§Task 6.2).
+/// (first match wins; the header values win over the query string).
+/// `/api/v1` gate only — the facade gate uses the header-only variant.
 pub(crate) fn supplied_token(req: &Request) -> Option<String> {
+    supplied_token_headers(req).or_else(|| query_token(req.uri().query()))
+}
+
+/// Header-only extraction (`Authorization: Bearer <t>` | `X-Api-Token: <t>`)
+/// for the facade gate: keeps app tokens out of `?token=` query strings,
+/// which proxy/access logs record verbatim. `/api/v1` keeps query parity
+/// via `supplied_token`.
+pub(crate) fn supplied_token_headers(req: &Request) -> Option<String> {
     let headers = req.headers();
     if let Some(token) = headers
         .get(header::AUTHORIZATION)
@@ -48,10 +56,10 @@ pub(crate) fn supplied_token(req: &Request) -> Option<String> {
     {
         return Some(token.trim().to_string());
     }
-    if let Some(v) = headers.get("x-api-token").and_then(|v| v.to_str().ok()) {
-        return Some(v.trim().to_string());
-    }
-    query_token(req.uri().query())
+    headers
+        .get("x-api-token")
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.trim().to_string())
 }
 
 /// Case-insensitive `bearer ` scheme prefix (RFC 9110: the auth scheme is
