@@ -85,6 +85,11 @@ git clone --depth 1 https://github.com/formulahendry/wechat-acp.git acp
 git clone --depth 1 https://github.com/Tencent/openclaw-weixin.git openclaw
 git clone --depth 1 --filter=blob:none --sparse https://github.com/NousResearch/hermes-official-plugins.git hermes
 (cd hermes && git sparse-checkout set weixin)
+# consumer-side references (Muse / agent-consumer patterns)
+git clone --depth 1 https://github.com/wong2/muse-in-wechat.git muse-in-wechat
+git clone --depth 1 https://github.com/yincongcyincong/MuseBot.git MuseBot
+git clone --depth 1 https://github.com/lawrencewzen/wx-bot.git wx-bot
+git clone --depth 1 https://github.com/samirlindskog538-web/muse-wechat-ilink-skill.git muse-skill
 ```
 
 ### What each reference contributes
@@ -96,6 +101,10 @@ git clone --depth 1 --filter=blob:none --sparse https://github.com/NousResearch/
 | **wechat-acp** (TS) | iLink client in ~700 LOC: poll backoff ladder (2 s retry ×3 → 30 s; `-14` → 1 h sleep), `client_id` idempotency (`wechat-acp-<uuid>`), `TEXT_CHUNK_LIMIT=4000`, `REPLY_SEND_SPACING_MS=150`, pending-text `/acp-more` recovery pattern, media AES key encoding quirk. |
 | **muse bridge** (Python, single file) | Protocol doc-of-record (`ilink.py`, 3.9k lines, heavily commented with protocol quirks): send-before-reply merge, no-retry-on-send-failure (server acked-but-dropped double-send problem), inbound dedupe by `message_id` (500-entry disk record), proactive send with cached `context_token`, media upload enum mismatch notes, Range-resume downloads, owner allowlist enforcement at poll stage, health command. |
 | **yuuouu WeChat-Bridge** (Python) | The compatibility API surface (exact routes/auth/response shapes — reproduced in Phase 4), delivery protection productization (statuses, TTLs, `/pull`), webhook adapters (grafana/github/uptimekuma/bark). |
+| **wx-bot** (TS, consumer-side) | A consumer's view of an iLink bridge: `delivery: "webhook" \| "pull"` modes, `alert` events (login expired / recovered) vs `message` events, reply via send. Adopted as the model for our pull-mode consumption (Task 3.4 `after_seq`) and alert events. |
+| **muse-in-wechat** (TS) | How Muse is driven programmatically: Muse SDK tokens (gadgets.muse.ai), `sendMessage(message, {images, sessionId})`. Basis for the optional Muse SDK adapter (Phase 8.6). |
+| **muse-wechat-ilink-skill** | Muse-hook deployment patterns: hook definition, watchdog heartbeat, bridge health checks — mapped to our webhook + `/api/v1/status` + `/api/v1/send` in the Muse consumer recipe. |
+| **MuseBot** (Go) | Multi-platform LLM bot framework (Telegram/Discord/WeCom/QQ/WeChat); relevance is adapter-only — it would need its own platform adapter to consume us. Not a contract source. |
 
 ### Compatibility decisions
 
@@ -159,6 +168,26 @@ impl WechatClient {
 Smartone-side work (separate repo, after Phase 3 milestone): extend `detect_siblings` for the
 wechat plugin, add `WechatClient`, config fields (`wechat_enabled`, `wechat_target`, fan-out mode:
 whatsapp-only / wechat-only / both), and a `test-bridge` path that calls `check()` + a test send.
+
+## Consumer recipes (Muse and other AI-assistant hooks)
+
+Three supported consumption patterns; all run over the canonical API — no special endpoints:
+
+1. **Muse hook** (replaces deploying the gfydfhcf Python bridge + its skill): Muse's hook subscribes
+   to the **webhook** (`message.received` carries `from_user`, `text`, `reference`, `media.path`);
+   the hook replies with `POST /api/v1/send {"to": from_user, "text": …}`; the watchdog polls
+   `GET /api/v1/status` (`logged_in`, `last_poll_at`); proactive pushes are plain sends (the bridge
+   owns context tokens). Rapid-message merge, typing indicators, 10-limit buffering and
+   `session.expired` alerts are the bridge's job — exactly what the muse bridge productized.
+2. **Pull consumer** (wx-bot-style agents that can't hold SSE): `GET /api/v1/messages?after_seq=<N>`
+   returns journal entries past a cursor (consumer owns the cursor, ack-free at-least-once); reply
+   via `/api/v1/send`; bridge anomalies arrive as webhook/SSE `alert`-class events
+   (`session.expired`, `login`, `logout`, `delivery.buffered`).
+3. **yuuouu async-reply** (existing integrations): webhook POST → process → `POST /api/send`
+   (compat route) with `to = from_user`.
+
+Guides land in `docs/consumers.md` (Task 4.5) with copy-paste `curl` and hook-definition templates
+adapted from `reference/muse-skill/references/hook-definition.json`.
 
 
 
@@ -809,9 +838,11 @@ JSON-b64 media bodies, size caps, `send/voice` static 400, multicast comma lists
 for each endpoint incl. buffered-200 semantics and `allow_buffer=false` → 400.
 Commit `feat(api): canonical send/typing/pull`.
 
-**Task 3.4 — messages/contacts/delivery + SSE** (~45 min): journal-backed `messages` (`before_seq`),
-`contacts`, `delivery?id`; SSE with `id:` = seq, `Last-Event-ID` replay from journal+ring, 15 s
-keepalive. Tests: SSE stream assertion with `axum` body polling.
+**Task 3.4 — messages/contacts/delivery + SSE** (~45 min): journal-backed `messages` with both
+directions — `?before_seq=` (history pages) and **`?after_seq=` (pull-consumer cursor mode,
+wx-bot-style; consumer owns the cursor, at-least-once)** — `contacts`, `delivery?id`; SSE with
+`id:` = seq, `Last-Event-ID` replay from journal+ring, 15 s keepalive. Tests: SSE stream assertion
+with `axum` body polling; pull-mode cursor tests (fresh install → empty, gaps, replay).
 Commit `feat(api): history + sse replay`.
 
 **Task 3.5 — webhook dispatcher** (~45 min): event envelope per §API, `X-WB-Signature` HMAC-SHA256
@@ -881,6 +912,15 @@ This is the first real-world proof — do not proceed until a live WeChat messag
   `WechatClient` will send (guards against accidental contract drift).
 - Verify: `cargo test -p wechatbridge-daemon --test smartone_contract` green.
 - Commit `test(api): smartone-aon integration contract`.
+
+**Task 4.5 — AI-assistant consumer docs** (~30 min)
+- `docs/consumers.md`: the three §Consumer recipes (Muse hook, pull consumer, yuuouu async-reply)
+  with copy-paste curl sequences, a `hook-definition.json` template adapted from
+  `reference/muse-skill/references/hook-definition.json`, and a watchdog recipe against
+  `/api/v1/status`. Mentions the muse-in-wechat/Muse SDK adapter pointer (Phase 8.6).
+- Verify: docs build none; sanity-run every curl in the doc against a local daemon (manual step
+  recorded in commit body).
+- Commit `docs: consumer recipes (muse hook, pull, async-reply)`.
 
 ### Phase 5 — OPNsense plugin
 
@@ -995,6 +1035,10 @@ Commit `feat(plugin): multi-account UI`.
 - **8.4 bot-spam-ticket bind-other-owner flow** (openclaw bot-spam-ticket.ts) — only if you actually
   need to bind the bot to another WeChat account's owner.
 - **8.5 dashboard widget + README/AGENTS.md/llms.txt/CHANGELOG finalization; `v0.1.0` tag.**
+- **8.6 (optional) Muse SDK adapter**: a `muse` consumer module in the daemon — inbound
+  `message.received` → Muse SDK (`gadgets.muse.ai`, SDK token from config; see
+  `reference/muse-in-wechat/index.ts`) → reply via the engine. Only if you actually run Muse;
+  the external webhook adapter (§Consumer recipes) needs no daemon code.
 
 ## Acceptance criteria (v0.1.0)
 
