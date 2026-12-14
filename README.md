@@ -15,6 +15,29 @@ sh scripts/build-freebsd.sh   # dist/wechatbridge-daemon-freebsd-amd64
 sh scripts/build-pkg.sh       # staged FreeBSD package
 ```
 
+## Notifications (`configctl wechatbridge.notify`)
+
+The daemon can push a WeChat message to a fixed recipient — handy for router
+alerts from cron jobs or shell scripts. OPNsense's notification pipeline
+(`/usr/local/etc/inc/notices.inc`, System → Settings → Notifications) does not
+accept plugin backends, so the bridge exposes a configd action instead; wire
+it through the standard cron scheduler:
+
+1. Set **Notify Target** on Services → WeChat Bridge (a contact name or user
+   ID; default is WeChat's file-transfer assistant `filehelper`).
+2. System → Settings → Cron → add a job:
+   - Command: `/usr/local/sbin/configctl`
+   - Parameters: `wechatbridge notify "nightly health ping: router is alive"`
+3. From scripts/shells the same call is
+   `configctl wechatbridge notify 'text'`; the one-line JSON answer
+   (`{"ok":true,…}`) is the delivery receipt.
+
+Nightly-health-ping example (direct crontab style):
+
+```
+0 5 * * * root /usr/local/sbin/configctl wechatbridge notify 'nightly health ping' >/dev/null 2>&1
+```
+
 ## yuuouu WeChat-Bridge compatibility (`/api/*`)
 
 The `/api/*` routes mirror the yuuouu WeChat-Bridge surface so existing

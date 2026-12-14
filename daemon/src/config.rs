@@ -56,6 +56,9 @@ pub struct Config {
     /// probes again (WECHAT_STALE_RETRY_HOURS, default 1; 0 = stop until
     /// re-login). Deviation from muse's hard-coded 1 h keep-trying.
     pub stale_retry_hours: u64,
+    /// Default recipient for `ctl notify` (WECHAT_NOTIFY_TARGET): contact
+    /// name or user_id; ctl falls back to WeChat's filehelper when unset.
+    pub notify_target: Option<String>,
     /// Expose the MCP server for downstream agents (WECHAT_MCP_ENABLED,
     /// default 0). Serves JSON-RPC at /mcp next to the REST API (Phase 3b).
     pub mcp_enabled: bool,
@@ -177,6 +180,7 @@ impl Config {
             stale_retry_hours: get("WECHAT_STALE_RETRY_HOURS", "1")
                 .parse()
                 .map_err(|_| "invalid WECHAT_STALE_RETRY_HOURS (want hours)".to_string())?,
+            notify_target: get_opt("WECHAT_NOTIFY_TARGET"),
             mcp_enabled: get("WECHAT_MCP_ENABLED", "0") == "1",
             mcp_token: get_opt("WECHAT_MCP_TOKEN"),
             mcp_allowed_cidrs,
@@ -326,6 +330,7 @@ mod tests {
             ilink_cdn_base_url: DEFAULT_ILINK_CDN_BASE_URL.into(),
             pending_ttl_hours: 72,
             stale_retry_hours: 1,
+            notify_target: None,
             mcp_enabled: false,
             mcp_token: None,
             mcp_allowed_cidrs: Vec::new(),

@@ -236,6 +236,16 @@ $(document).ready(function () {
         });
     });
 
+    $('#btn-wx-notify').click(function () {
+        var text = $('#wx-notify-text').val();
+        if (!text) { showMsg('Notification text is required.', 'warning'); return; }
+        ajaxCall('/api/wechatbridge/service/notify', { text: text }, function (data) {
+            if (data && data.ok === false) { showMsg(data.error || 'Notify failed.', 'danger'); return; }
+            showMsg('Notification sent' + (data && data.to ? ' to ' + data.to : '') + '.', 'success');
+            $('#wx-notify-text').val('');
+        });
+    });
+
     $('#btn-wx-webhook-test').click(function () {
         ajaxCall('/api/wechatbridge/service/webhookTest', {}, function (data) {
             showMsg(data && data.ok !== false ? 'Test event dispatched to the webhook URL.' : 'Dispatch failed.', data && data.ok !== false ? 'success' : 'danger');
@@ -349,6 +359,16 @@ $(document).ready(function () {
                 <button id="btn-wx-pull" class="btn btn-default" title="{{ lang._('Deliver messages buffered by the 10-message limit') }}">{{ lang._('Pull') }}</button>
             </span>
         </div>
+        <div class="input-group" style="max-width:520px; margin-top:10px;">
+            <span class="input-group-addon">{{ lang._('Notify') }}</span>
+            <input id="wx-notify-text" type="text" class="form-control" placeholder="{{ lang._('Push an alert to the notify target (or filehelper)') }}" />
+            <span class="input-group-btn">
+                <button id="btn-wx-notify" class="btn btn-default">{{ lang._('Notify') }}</button>
+            </span>
+        </div>
+        <p class="help-block" style="max-width:640px; margin-top:12px;">
+            {{ lang._('Push alerts from cron or shell: System → Settings → Cron → add a job with command /usr/local/sbin/configctl and parameters wechatbridge notify "nightly health ping" (delivered to the Notify Target from Settings, default filehelper). Scripts can call the same configd action directly.') }}
+        </p>
     </div>
 
     <hr />

@@ -1,0 +1,23 @@
+<metadata>
+    <wechatbridge>
+        <filename>WechatBridge.js</filename>
+        <link>/ui/wechatbridge/index</link>
+        <endpoints>
+            <endpoint>/api/wechatbridge/service/status</endpoint>
+        </endpoints>
+        <translations>
+            <title>WeChat Bridge</title>
+            <connected>Connected</connected>
+            <stale>Stale poll</stale>
+            <awaiting>Awaiting first poll</awaiting>
+            <no_polls>No recent polls</no_polls>
+            <not_linked>Not linked</not_linked>
+            <unavailable>Unavailable</unavailable>
+            <account>Account</account>
+            <contacts>Contacts</contacts>
+            <pending>Pending</pending>
+            <session>Session</session>
+            <rescan_hint>Session is aging — re-link via Services → WeChat Bridge if sends start failing.</rescan_hint>
+        </translations>
+    </wechatbridge>
+</metadata>

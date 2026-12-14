@@ -137,6 +137,19 @@ pub async fn ctl(
                 Some(json!({"to": to, "text": text})),
             )
         }
+        "notify" => {
+            let text = opts
+                .get("text")
+                .map(|t| t.trim())
+                .filter(|t| !t.is_empty())
+                .ok_or("notify requires --text <text>")?;
+            let to = notify_recipient(&opts, &cfg);
+            (
+                http::Method::POST,
+                "/api/v1/send".to_string(),
+                Some(json!({"to": to, "text": text})),
+            )
+        }
         "webhook-test" => (
             http::Method::POST,
             "/api/v1/webhook/test".to_string(),
@@ -146,7 +159,7 @@ pub async fn ctl(
             return fail(
                 out,
                 &format!(
-                    "unknown ctl subcommand '{other}' (want status|token|qr|qr-status|qr-verify|logout|pull|send|webhook-test)"
+                    "unknown ctl subcommand '{other}' (want status|token|qr|qr-status|qr-verify|logout|pull|send|notify|webhook-test)"
                 ),
             );
         }
@@ -195,6 +208,19 @@ fn encode(raw: &str) -> String {
         .add(b'=')
         .add(b'%');
     percent_encoding::utf8_percent_encode(raw, CTL).to_string()
+}
+
+/// Recipient for `ctl notify`: `--to` flag first, then the model's
+/// `notify_target`, then WeChat's file-transfer assistant as the
+/// out-of-the-box default (§Task 5.2).
+fn notify_recipient(opts: &HashMap<String, String>, cfg: &Config) -> String {
+    let from_flag = opts.get("to").map(|t| t.trim()).filter(|t| !t.is_empty());
+    let from_cfg = cfg
+        .notify_target
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty());
+    from_flag.or(from_cfg).unwrap_or("filehelper").to_string()
 }
 
 /// `qr-status --login-id X`, `send --to A --text B`, … — flags into a map.
@@ -247,6 +273,7 @@ fn config_from_opnsense(config_path: &Path) -> Result<Config, String> {
         ("text_chunk_limit", "WECHAT_TEXT_CHUNK_LIMIT"),
         ("send_spacing_ms", "WECHAT_SEND_SPACING_MS"),
         ("message_retention", "WECHAT_MESSAGE_RETENTION"),
+        ("notify_target", "WECHAT_NOTIFY_TARGET"),
         ("ilink_base_url", "WECHAT_ILINK_BASE_URL"),
         ("ilink_cdn_base_url", "WECHAT_ILINK_CDN_BASE_URL"),
     ] {
@@ -419,6 +446,27 @@ mod tests {
         assert_eq!(cfg.webhook_url.as_deref(), Some("http://x/?a=1&b=2"));
         assert!(cfg.auto_flush, "empty element falls back to the default");
         std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn notify_recipient_prefers_flag_then_model_then_filehelper() {
+        let mut opts: HashMap<String, String> = HashMap::new();
+        let cfg = config_from_opnsense(Path::new("/nonexistent/config.xml")).expect("defaults");
+        assert_eq!(notify_recipient(&opts, &cfg), "filehelper");
+        opts.insert("to".to_string(), " alice ".to_string());
+        assert_eq!(notify_recipient(&opts, &cfg), "alice");
+        // Model-provided target (used when the action has no --to flag).
+        let path = write_config(
+            r#"<opnsense><WechatBridge><general><notify_target>ops-team</notify_target></general></WechatBridge></opnsense>"#,
+        );
+        let cfg = config_from_opnsense(&path).expect("parse");
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+        let empty: HashMap<String, String> = HashMap::new();
+        assert_eq!(notify_recipient(&empty, &cfg), "ops-team");
+        // An empty --to must not win over the model target.
+        let mut blank: HashMap<String, String> = HashMap::new();
+        blank.insert("to".to_string(), "  ".to_string());
+        assert_eq!(notify_recipient(&blank, &cfg), "ops-team");
     }
 
     #[test]

@@ -140,6 +140,18 @@ class ServiceController extends ApiControllerBase
         return $this->runJsonAction('webhooktest');
     }
 
+    public function notifyAction(): array
+    {
+        if (!$this->request->isPost()) {
+            return ['ok' => false, 'error' => 'POST required'];
+        }
+        $text = (string)$this->request->getPost('text', 'string', '');
+        if ($text === '') {
+            return ['ok' => false, 'error' => 'text is required'];
+        }
+        return $this->runJsonAction('notify', [$text]);
+    }
+
     public function logsAction(): array
     {
         $lines = (int)$this->request->get('lines', 'int', 150);
