@@ -4,6 +4,7 @@
 
 pub mod errors;
 pub mod login;
+pub mod poll;
 pub mod types;
 
 use std::time::Duration;

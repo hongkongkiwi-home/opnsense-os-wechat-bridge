@@ -1,6 +1,7 @@
 //! Durable state under `data_dir` (§State): JSON files + JSONL journals, all
 //! 0600, written via temp-file + rename(2). Expanded in Phase 2.
 
+pub mod cursor;
 pub mod session;
 
 use std::fs::{OpenOptions};

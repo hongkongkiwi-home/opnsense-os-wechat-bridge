@@ -16,6 +16,8 @@ pub struct RecordedRequest {
     pub url: String,
     pub headers: Vec<(String, String)>,
     pub body: Option<Vec<u8>>,
+    /// The client timeout passed to the transport (adoption assertions).
+    pub timeout: std::time::Duration,
 }
 
 impl RecordedRequest {
@@ -54,6 +56,11 @@ pub fn block_on<F: std::future::Future>(fut: F) -> F::Output {
 pub struct FakeTransport {
     script: Mutex<VecDeque<Scripted>>,
     requests: Mutex<Vec<RecordedRequest>>,
+    /// When the script is exhausted, repeat the final entry instead of
+    /// panicking (poll-loop tests end with a benign tail response).
+    loop_tail: bool,
+    /// Last scripted entry (loop_tail replay source).
+    last: Mutex<Option<Scripted>>,
 }
 
 impl FakeTransport {
@@ -61,7 +68,16 @@ impl FakeTransport {
         Self {
             script: Mutex::new(script.into()),
             requests: Mutex::new(Vec::new()),
+            loop_tail: false,
+            last: Mutex::new(None),
         }
+    }
+
+    /// Like `new`, but an exhausted script replays its last entry forever.
+    pub fn new_looping(script: Vec<Scripted>) -> Self {
+        let mut this = Self::new(script);
+        this.loop_tail = true;
+        this
     }
 
     /// Append one JSON response (`Content-Type: application/json`).
@@ -118,19 +134,38 @@ impl Transport for FakeTransport {
             url: url.to_string(),
             headers: headers.to_vec(),
             body: body.as_deref().map(<[u8]>::to_vec),
+            timeout: _timeout,
         });
-        let next = self
-            .script
-            .lock()
-            .unwrap()
-            .pop_front()
-            .expect("FakeTransport script exhausted — add a scripted response");
-        Box::pin(async move {
-            match next {
-                Scripted::Resp(r) => Ok(r),
-                Scripted::Timeout => Err(NetError::Timeout),
-                Scripted::Io(msg) => Err(NetError::Io(std::io::Error::other(msg))),
+        // Pull the next scripted outcome: pop the queue, or replay the last
+        // rendered outcome when looping (script exhausted).
+        let next = {
+            let mut script = self.script.lock().unwrap();
+            match script.pop_front() {
+                Some(entry) => {
+                    if self.loop_tail {
+                        *self.last.lock().unwrap() = Some(entry.clone());
+                    }
+                    render(entry)
+                }
+                None if self.loop_tail => render(
+                    self.last
+                        .lock()
+                        .unwrap()
+                        .clone()
+                        .expect("looping FakeTransport needs a non-empty script"),
+                ),
+                None => panic!("FakeTransport script exhausted — add a scripted response"),
             }
-        })
+        };
+        Box::pin(async move { next })
+    }
+}
+
+/// Turn a scripted entry into its outcome (fresh io::Error per call).
+fn render(entry: Scripted) -> Result<HttpResponse, NetError> {
+    match entry {
+        Scripted::Resp(r) => Ok(r),
+        Scripted::Timeout => Err(NetError::Timeout),
+        Scripted::Io(msg) => Err(NetError::Io(std::io::Error::other(msg))),
     }
 }

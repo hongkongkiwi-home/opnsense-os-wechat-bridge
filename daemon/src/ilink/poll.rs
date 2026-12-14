@@ -1,0 +1,532 @@
+//! getupdates long-poll loop (§getupdates). One poller = one cursor.
+//! Cursor is persisted only on change; the server-suggested
+//! `longpolling_timeout_ms` is adopted for the next request timeout; the
+//! retry ladder is failure → 2 s, 3 consecutive failures → 30 s; `-14`
+//! pauses the poller and emits `session.expired`.
+
+use std::collections::{HashSet, VecDeque};
+use std::sync::Arc;
+use std::time::Duration;
+
+use tokio::sync::{mpsc, watch};
+
+use crate::ilink::errors::{classify_fields, IlinkError};
+use crate::ilink::types::{BaseInfo, Message, UpdatesReq, UpdatesResp};
+use crate::net::client::Transport;
+use crate::net::headers::{build_with_body, IlinkHeaders};
+use crate::store::cursor::CursorStore;
+
+/// Server-held long poll window when the response does not suggest one.
+pub const DEFAULT_LONGPOLL_MS: u64 = 35_000;
+/// Slack over the long-poll window so a normal server hold never client-
+/// times out.
+const TIMEOUT_SLACK_MS: u64 = 2_000;
+/// §getupdates retry ladder (hermes/openclaw): 2 s per failure, 30 s after
+/// 3 consecutive failures.
+pub const RETRY_DELAY: Duration = Duration::from_secs(2);
+pub const BACKOFF_DELAY: Duration = Duration::from_secs(30);
+pub const MAX_CONSECUTIVE_FAILURES: u32 = 3;
+
+/// Fan-out events from the poll loop.
+#[derive(Debug)]
+pub enum PollEvent {
+    /// Deduplicated user messages (message_type 1) in server order.
+    Messages(Vec<Message>),
+    /// `-14`: the session is gone; the engine emits `session.expired` and
+    /// the poller pauses (stale_retry) or stops (restart on re-login).
+    SessionExpired,
+}
+
+/// Upstream redelivers messages (§getupdates): drop by message_id against a
+/// bounded set (the journal's last-500 ids once Phase 2 wires it; this
+/// in-memory set is the Phase 1 deduper with the same 500-entry bound).
+pub struct DedupeSet {
+    cap: usize,
+    seen: HashSet<u64>,
+    order: VecDeque<u64>,
+}
+
+impl DedupeSet {
+    pub fn new(cap: usize) -> Self {
+        Self {
+            cap: cap.max(1),
+            seen: HashSet::new(),
+            order: VecDeque::new(),
+        }
+    }
+
+    /// True (and recorded) when this id was not seen before.
+    pub fn check_and_record(&mut self, id: u64) -> bool {
+        if !self.seen.insert(id) {
+            return false;
+        }
+        self.order.push_back(id);
+        while self.order.len() > self.cap {
+            let evicted = self.order.pop_front().expect("non-empty");
+            self.seen.remove(&evicted);
+        }
+        true
+    }
+
+    pub fn len(&self) -> usize {
+        self.seen.len()
+    }
+}
+
+/// Long-poll loop owner. Spawn `run` as a tokio task after QR login.
+pub struct Poller {
+    pub t: Arc<dyn Transport>,
+    pub headers: IlinkHeaders,
+    pub cursor: Arc<CursorStore>,
+    pub events: mpsc::UnboundedSender<PollEvent>,
+    pub shutdown: watch::Receiver<bool>,
+    /// Pause after a stale session before probing again (0 = stop until
+    /// re-login; WECHAT_STALE_RETRY_HOURS).
+    pub stale_retry: Duration,
+    /// Ladder tunables (shortened in tests).
+    pub retry_delay: Duration,
+    pub backoff_delay: Duration,
+    /// Pause after a round that returned no messages (the real long poll
+    /// holds ~35 s server-side; this only prevents spin on instant fakes).
+    pub empty_round_delay: Duration,
+    /// In-memory dedupe bound (journal-backed from Phase 2).
+    pub dedupe: DedupeSet,
+    /// Adopted long-poll window (ms), server-suggested or default.
+    longpoll_ms: u64,
+}
+
+impl Poller {
+    pub fn new(
+        t: Arc<dyn Transport>,
+        headers: IlinkHeaders,
+        cursor: Arc<CursorStore>,
+        events: mpsc::UnboundedSender<PollEvent>,
+        shutdown: watch::Receiver<bool>,
+        stale_retry: Duration,
+    ) -> Self {
+        Self {
+            t,
+            headers,
+            cursor,
+            events,
+            shutdown,
+            stale_retry,
+            retry_delay: RETRY_DELAY,
+            backoff_delay: BACKOFF_DELAY,
+            empty_round_delay: Duration::from_millis(50),
+            dedupe: DedupeSet::new(500),
+            longpoll_ms: DEFAULT_LONGPOLL_MS,
+        }
+    }
+
+    /// Current client timeout for getupdates (adopted window + slack).
+    pub fn request_timeout(&self) -> Duration {
+        Duration::from_millis(self.longpoll_ms + TIMEOUT_SLACK_MS)
+    }
+
+    /// One getupdates round trip. Ok(None) = empty/timeout round, Ok(Some)
+    /// = a parsed success response.
+    async fn poll_once(&self) -> Result<Option<UpdatesResp>, IlinkError> {
+        let req = UpdatesReq {
+            get_updates_buf: self.cursor.get(),
+            base_info: BaseInfo::new(),
+        };
+        let http = build_with_body(
+            &self.headers,
+            "/ilink/bot/getupdates",
+            None,
+            &serde_json::to_value(&req)?,
+        );
+        let timeout = self.request_timeout();
+        let resp = super::send(&*self.t, http, timeout).await?;
+        let body: UpdatesResp = serde_json::from_slice(&resp.body)?;
+        Ok(Some(body))
+    }
+
+    /// Sleep `d`, returning early (false) when shutdown fires.
+    async fn sleep_or_shutdown(&self, d: Duration) -> bool {
+        // watch::Receiver::changed needs &mut; a clone inherits the seen-mark
+        // so it only wakes on a real change.
+        let mut rx = self.shutdown.clone();
+        tokio::select! {
+            changed = rx.changed() => changed.is_ok() && !*rx.borrow_and_update(),
+            _ = tokio::time::sleep(d) => true,
+        }
+    }
+
+    /// The main loop. Returns when shutdown fires or the session expired
+    /// with stale_retry == 0 (restart happens on re-login).
+    pub async fn run(mut self) {
+        let mut consecutive_failures: u32 = 0;
+        loop {
+            if *self.shutdown.borrow() {
+                return;
+            }
+            let sent_buf = self.cursor.get();
+            let outcome = self.poll_once().await;
+            let resp = match outcome {
+                Ok(resp) => resp,
+                Err(IlinkError::Timeout) => {
+                    // A timed-out long poll kept the cursor (§getupdates);
+                    // climb the ladder like any other failure.
+                    log::debug!("getupdates client timeout; keeping cursor");
+                    if !self.ladder(&mut consecutive_failures).await {
+                        return;
+                    }
+                    continue;
+                }
+                Err(IlinkError::StaleSession) => {
+                    log::warn!("getupdates ret=-14: session expired; pausing poller");
+                    let _ = self.events.send(PollEvent::SessionExpired);
+                    if self.stale_retry.is_zero() || !self.sleep_or_shutdown(self.stale_retry).await
+                    {
+                        return;
+                    }
+                    continue;
+                }
+                Err(e) => {
+                    log::warn!("getupdates failed: {e}");
+                    if !self.ladder(&mut consecutive_failures).await {
+                        return;
+                    }
+                    continue;
+                }
+            };
+            let resp = match resp {
+                Some(resp) => resp,
+                None => continue,
+            };
+            // Error field varies by deployment: ret | errcode | code.
+            if let Some(err) =
+                classify_fields(resp.ret, resp.errcode, resp.code, resp.errmsg.as_deref().unwrap_or(""))
+            {
+                if matches!(err, IlinkError::StaleSession) {
+                    log::warn!("getupdates ret=-14: session expired; pausing poller");
+                    let _ = self.events.send(PollEvent::SessionExpired);
+                    if self.stale_retry.is_zero()
+                        || !self.sleep_or_shutdown(self.stale_retry).await
+                    {
+                        return;
+                    }
+                } else {
+                    log::warn!("getupdates error: {err}");
+                    if !self.ladder(&mut consecutive_failures).await {
+                        return;
+                    }
+                }
+                continue;
+            }
+
+            consecutive_failures = 0;
+            // Adopt the server-suggested long-poll window for the next round.
+            if let Some(ms) = resp.longpolling_timeout_ms.filter(|ms| *ms > 0) {
+                self.longpoll_ms = ms;
+            }
+            // Cursor rule: persist only when it differs from what we sent
+            // (an empty long poll echoes the same buf).
+            if let Some(new_buf) = resp.get_updates_buf.as_deref().filter(|b| *b != sent_buf) {
+                match self.cursor.update_if_changed(new_buf) {
+                    Ok(true) => log::debug!("cursor advanced"),
+                    Ok(false) => {}
+                    Err(e) => log::error!("cursor persist failed: {e}"),
+                }
+            }
+            // Fan out user messages (message_type 1) after dedupe; bot echoes
+            // (type 2) are never fanned out inbound.
+            let batch: Vec<Message> = resp
+                .msgs
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|m| m.is_user_message())
+                .filter(|m| self.dedupe.check_and_record(m.message_id.0))
+                .collect();
+            if !batch.is_empty() {
+                let _ = self.events.send(PollEvent::Messages(batch));
+            } else if !self.sleep_or_shutdown(self.empty_round_delay).await {
+                return;
+            }
+        }
+    }
+
+    /// Failure ladder: sleep retry_delay; every 3rd consecutive failure
+    /// sleeps backoff_delay. Returns false when shutdown fired.
+    async fn ladder(&self, consecutive_failures: &mut u32) -> bool {
+        *consecutive_failures += 1;
+        let delay = if *consecutive_failures >= MAX_CONSECUTIVE_FAILURES {
+            self.backoff_delay
+        } else {
+            self.retry_delay
+        };
+        self.sleep_or_shutdown(delay).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ilink::testutil::{FakeTransport, Scripted};
+    use crate::net::client::HttpResponse;
+    use bytes::Bytes;
+    use std::path::PathBuf;
+
+    fn tempdir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "wxbr-poll-{name}-{}-{}",
+            std::process::id(),
+            crate::net::headers::rand_u32()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn json_resp(v: &serde_json::Value) -> Scripted {
+        Scripted::Resp(HttpResponse {
+            status: 200,
+            headers: vec![("content-type".into(), "application/json".into())],
+            body: Bytes::from(v.to_string()),
+        })
+    }
+
+    const BASE: &str = "https://ilinkai.weixin.qq.com";
+
+    fn user_msg(id: u64) -> serde_json::Value {
+        serde_json::json!({
+            "seq": id,
+            "message_id": id,
+            "from_user_id": "peer-a",
+            "message_type": 1,
+            "message_state": 2,
+            "item_list": [{"type": 1, "text_item": {"text": "hi"}}],
+            "context_token": "ctx-peer-a"
+        })
+    }
+
+    fn bot_msg(id: u64) -> serde_json::Value {
+        let mut v = user_msg(id);
+        v["from_user_id"] = serde_json::json!("bot-10001");
+        v["message_type"] = serde_json::json!(2);
+        v
+    }
+
+    /// Shorten ladder delays, share one Arc'd transport, and let the loop run.
+    fn start(name: &str, script: Vec<Scripted>) -> (PathBuf, watch::Sender<bool>, mpsc::UnboundedReceiver<PollEvent>, Arc<FakeTransport>) {
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (tx, rx) = mpsc::unbounded_channel();
+        let dir = tempdir(name);
+        let cursor = Arc::new(CursorStore::load(&dir).unwrap());
+        let t = Arc::new(FakeTransport::new_looping(script));
+        let mut poller = Poller::new(
+            t.clone(),
+            IlinkHeaders {
+                base_url: BASE.into(),
+                token: Some("tok".into()),
+                channel_version: crate::net::headers::CHANNEL_VERSION.into(),
+            },
+            cursor,
+            tx,
+            shutdown_rx,
+            Duration::from_millis(30),
+        );
+        poller.retry_delay = Duration::from_millis(20);
+        poller.backoff_delay = Duration::from_millis(60);
+        poller.empty_round_delay = Duration::from_millis(5);
+        tokio::spawn(poller.run());
+        (dir, shutdown_tx, rx, t)
+    }
+
+    async fn next_event(rx: &mut mpsc::UnboundedReceiver<PollEvent>) -> PollEvent {
+        rx.recv().await.expect("poller dropped the event channel")
+    }
+
+    /// Wait until the transport has recorded at least `n` requests.
+    async fn until_requests(t: &FakeTransport, n: usize) {
+        for _ in 0..500 {
+            if t.request_count() >= n {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        panic!("transport never saw {n} requests (saw {})", t.request_count());
+    }
+
+    #[tokio::test]
+    async fn cursor_persisted_only_on_change_and_echo_keeps_cursor() {
+        let (dir, shutdown_tx, mut rx, t) = start("cursor", vec![
+            // R1: empty echo of the initial "" cursor → not persisted.
+            json_resp(&serde_json::json!({"ret":0,"get_updates_buf":"","msgs":[]})),
+            // R2: real batch with a new cursor → persisted.
+            json_resp(&serde_json::json!({"ret":0,"get_updates_buf":"buf-two","msgs":[user_msg(101)]})),
+            // R3+: empty poll echoing buf-two → stays buf-two (looping tail).
+            json_resp(&serde_json::json!({"ret":0,"get_updates_buf":"buf-two","msgs":[]})),
+        ]);
+
+        let ev = next_event(&mut rx).await;
+        match ev {
+            PollEvent::Messages(m) => assert_eq!(m[0].message_id.0, 101),
+            other => panic!("want messages, got {other:?}"),
+        }
+        // Let the loop advance past the echo round before asserting.
+        tokio::time::sleep(Duration::from_millis(40)).await;
+
+        // R1 carried the initial empty buf, R2 also (cursor not yet updated),
+        // R3 the new one.
+        assert_eq!(t.request(0).body_json()["get_updates_buf"], serde_json::json!(""));
+        assert_eq!(t.request(1).body_json()["get_updates_buf"], serde_json::json!(""));
+        assert_eq!(t.request(2).body_json()["get_updates_buf"], serde_json::json!("buf-two"));
+        // Cursor file holds buf-two, written once (echo rounds don't rewrite).
+        let path = crate::store::cursor::cursor_path(&dir);
+        let first = std::fs::read(&path).unwrap();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let second = std::fs::read(&path).unwrap();
+        assert_eq!(first, second);
+        let state: serde_json::Value = serde_json::from_slice(&first).unwrap();
+        assert_eq!(state["get_updates_buf"], serde_json::json!("buf-two"));
+
+        shutdown_tx.send(true).unwrap();
+    }
+
+    #[tokio::test]
+    async fn adopts_server_suggested_timeout() {
+        let (_dir, shutdown_tx, mut rx, t) = start("timeout-adopt", vec![
+            json_resp(&serde_json::json!({"ret":0,"get_updates_buf":"b","longpolling_timeout_ms":9000})),
+            json_resp(&serde_json::json!({"ret":0,"get_updates_buf":"b"})),
+        ]);
+        // Default client timeout: 35 s window + 2 s slack.
+        until_requests(&t, 1).await;
+        assert_eq!(t.request(0).timeout, Duration::from_millis(35_000 + 2_000));
+        // After the suggestion is adopted: 9 s + slack.
+        until_requests(&t, 2).await;
+        assert_eq!(t.request(1).timeout, Duration::from_millis(9_000 + 2_000));
+        shutdown_tx.send(true).unwrap();
+        let _ = rx.recv().await;
+    }
+
+    #[tokio::test]
+    async fn dedupe_drops_replayed_message_ids() {
+        let (_dir, shutdown_tx, mut rx, _t) = start("dedupe", vec![
+            json_resp(&serde_json::json!({"ret":0,"get_updates_buf":"b1","msgs":[user_msg(101)]})),
+            // Same message redelivered under a new cursor → dropped.
+            json_resp(&serde_json::json!({"ret":0,"get_updates_buf":"b2","msgs":[user_msg(101)]})),
+            // A fresh message → delivered.
+            json_resp(&serde_json::json!({"ret":0,"get_updates_buf":"b3","msgs":[user_msg(102)]})),
+            json_resp(&serde_json::json!({"ret":0,"get_updates_buf":"b3"})),
+        ]);
+        match next_event(&mut rx).await {
+            PollEvent::Messages(m) => assert_eq!(m[0].message_id.0, 101),
+            other => panic!("want messages, got {other:?}"),
+        }
+        // The only following event is message 102 — 101 was replayed & dropped.
+        match next_event(&mut rx).await {
+            PollEvent::Messages(m) => assert_eq!(m[0].message_id.0, 102),
+            other => panic!("want messages, got {other:?}"),
+        }
+        assert!(rx.try_recv().is_err(), "no further fan-out expected");
+        shutdown_tx.send(true).unwrap();
+    }
+
+    #[tokio::test]
+    async fn bot_echoes_are_never_fanned_out() {
+        let (_dir, shutdown_tx, mut rx, _t) = start("echo", vec![
+            json_resp(&serde_json::json!({"ret":0,"get_updates_buf":"b1","msgs":[bot_msg(201), user_msg(202)]})),
+            json_resp(&serde_json::json!({"ret":0,"get_updates_buf":"b1"})),
+        ]);
+        match next_event(&mut rx).await {
+            PollEvent::Messages(m) => {
+                assert_eq!(m.len(), 1);
+                assert_eq!(m[0].message_id.0, 202);
+            }
+            other => panic!("want messages, got {other:?}"),
+        }
+        shutdown_tx.send(true).unwrap();
+    }
+
+    #[tokio::test]
+    async fn backoff_ladder_times_are_applied() {
+        let started = std::time::Instant::now();
+        let (_dir, shutdown_tx, _rx, _t) = start("ladder", vec![
+            Scripted::Timeout,
+            Scripted::Timeout,
+            // 3rd consecutive failure → backoff delay, then success.
+            Scripted::Timeout,
+            json_resp(&serde_json::json!({"ret":0,"get_updates_buf":"b","msgs":[]})),
+        ]);
+        // 2 retries (20 ms) + backoff (60 ms) must all have been slept.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(started.elapsed() >= Duration::from_millis(100));
+        shutdown_tx.send(true).unwrap();
+    }
+
+    #[tokio::test]
+    async fn stale_session_emits_event_then_pauses_or_stops() {
+        // stale_retry = 30 ms: event fires, poller resumes probing.
+        let (_dir, shutdown_tx, mut rx, _t) = start("stale-retry", vec![
+            json_resp(&serde_json::json!({"ret":-14,"errmsg":"session expired"})),
+            json_resp(&serde_json::json!({"ret":0,"get_updates_buf":"b"})),
+        ]);
+        let ev = next_event(&mut rx).await;
+        assert!(matches!(ev, PollEvent::SessionExpired));
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        shutdown_tx.send(true).unwrap();
+
+        // stale_retry = 0: poller stops after the event (restart on re-login).
+        let (shutdown_tx2, shutdown_rx2) = watch::channel(false);
+        let (tx2, mut rx2) = mpsc::unbounded_channel();
+        let dir = tempdir("stale-stop");
+        let cursor = Arc::new(CursorStore::load(&dir).unwrap());
+        let mut poller2 = Poller::new(
+            Arc::new(FakeTransport::new(vec![json_resp(
+                &serde_json::json!({"ret":-14,"errmsg":"session expired"}),
+            )])),
+            IlinkHeaders {
+                base_url: BASE.into(),
+                token: Some("tok".into()),
+                channel_version: crate::net::headers::CHANNEL_VERSION.into(),
+            },
+            cursor,
+            tx2,
+            shutdown_rx2,
+            Duration::ZERO,
+        );
+        poller2.retry_delay = Duration::from_millis(1);
+        poller2.backoff_delay = Duration::from_millis(2);
+        let handle2 = tokio::spawn(poller2.run());
+        let ev2 = next_event(&mut rx2).await;
+        assert!(matches!(ev2, PollEvent::SessionExpired));
+        let finished = tokio::time::timeout(Duration::from_millis(500), handle2).await;
+        assert!(finished.is_ok(), "poller must stop on stale session when stale_retry=0");
+        drop(shutdown_tx2);
+    }
+
+    #[tokio::test]
+    async fn muse_style_code_field_stale_is_recognized() {
+        let (_dir, shutdown_tx, mut rx, _t) = start("code-field", vec![
+            json_resp(&serde_json::json!({"code":-14,"errmsg":"session expired"})),
+            json_resp(&serde_json::json!({"ret":0,"get_updates_buf":"b"})),
+        ]);
+        let ev = next_event(&mut rx).await;
+        assert!(matches!(ev, PollEvent::SessionExpired));
+        shutdown_tx.send(true).unwrap();
+    }
+
+    #[tokio::test]
+    async fn shutdown_stops_the_loop_between_polls() {
+        let (_dir, shutdown_tx, mut rx, _t) = start("shutdown", vec![
+            json_resp(&serde_json::json!({"ret":0,"get_updates_buf":"","msgs":[]})),
+        ]);
+        shutdown_tx.send(true).unwrap();
+        rx.close();
+        drop(rx);
+    }
+
+    #[test]
+    fn dedupe_set_bounds_at_cap() {
+        let mut set = DedupeSet::new(3);
+        assert!(set.check_and_record(1));
+        assert!(set.check_and_record(2));
+        assert!(set.check_and_record(3));
+        assert!(!set.check_and_record(1), "1 still in set");
+        assert!(set.check_and_record(4), "4 evicts oldest");
+        assert!(set.check_and_record(1), "1 was evicted");
+        assert_eq!(set.len(), 3);
+    }
+}

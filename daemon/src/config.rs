@@ -47,6 +47,10 @@ pub struct Config {
     pub ilink_base_url: String,
     /// iLink CDN base override (WECHAT_ILINK_CDN_BASE_URL).
     pub ilink_cdn_base_url: String,
+    /// Hours to keep the poller paused after a stale session (-14) before it
+    /// probes again (WECHAT_STALE_RETRY_HOURS, default 1; 0 = stop until
+    /// re-login). Deviation from muse's hard-coded 1 h keep-trying.
+    pub stale_retry_hours: u64,
 }
 
 fn parse_cidrs(raw: &str) -> Result<Vec<(IpAddr, u8)>, String> {
@@ -144,6 +148,9 @@ impl Config {
             ilink_cdn_base_url: get("WECHAT_ILINK_CDN_BASE_URL", DEFAULT_ILINK_CDN_BASE_URL)
                 .trim_end_matches('/')
                 .to_string(),
+            stale_retry_hours: get("WECHAT_STALE_RETRY_HOURS", "1")
+                .parse()
+                .map_err(|_| "invalid WECHAT_STALE_RETRY_HOURS (want hours)".to_string())?,
             allowed_cidrs,
             data_dir,
         })
@@ -224,6 +231,7 @@ mod tests {
             builtin_commands: false,
             ilink_base_url: DEFAULT_ILINK_BASE_URL.into(),
             ilink_cdn_base_url: DEFAULT_ILINK_CDN_BASE_URL.into(),
+            stale_retry_hours: 1,
         }
     }
 
