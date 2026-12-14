@@ -19,6 +19,11 @@ mod net;
 /// Signed webhook dispatcher, wired by the engine (Phase 2).
 #[allow(dead_code)]
 mod webhook;
+/// MCP server for downstream agents (Phase 3b). The permission-gated
+/// router mounts into the Phase 3 API router; tools call the same engine
+/// capabilities the REST API exposes.
+#[allow(dead_code)]
+mod mcp;
 
 fn main() {
     let cfg = match config::Config::from_env() {
