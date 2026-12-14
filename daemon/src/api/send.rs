@@ -26,6 +26,12 @@ pub const IMAGE_MAX_BYTES: usize = 10 * 1024 * 1024;
 pub const VIDEO_MAX_BYTES: usize = 50 * 1024 * 1024;
 pub const FILE_MAX_BYTES: usize = 100 * 1024 * 1024;
 
+/// JSON b64 media bodies carry the binary cap plus base64 expansion plus
+/// JSON overhead: `FILE_MAX_BYTES * 4/3 + 1024` (replaces the loose
+/// `* 4 + 1024`). The MCP body limit shares this constant so both surfaces
+/// accept the same worst-case `send_media` payload (review findings 4+10).
+pub(crate) const B64_BODY_MAX_BYTES: usize = FILE_MAX_BYTES * 4 / 3 + 1024;
+
 #[derive(Deserialize)]
 pub struct SendBody {
     pub to: String,
@@ -407,8 +413,9 @@ impl<S: Send + Sync> FromRequest<S> for MediaBody {
 /// JSON b64 shape: `{to, image_b64|video_b64|file_b64, file_name?, text?,
 /// request_id?, allow_buffer?}`.
 async fn json_body(req: Request<axum::body::Body>) -> Result<MediaPayload, Response> {
-    // Read at most the hard media cap + JSON overhead.
-    let bytes = match axum::body::to_bytes(req.into_body(), FILE_MAX_BYTES * 4 + 1024).await {
+    // Read at most the media cap + base64 expansion + JSON overhead
+    // (B64_BODY_MAX_BYTES, shared with the MCP body limit).
+    let bytes = match axum::body::to_bytes(req.into_body(), B64_BODY_MAX_BYTES).await {
         Ok(b) => b,
         Err(e) => return Err(err_resp(StatusCode::BAD_REQUEST, format!("unreadable body: {e}"))),
     };
@@ -456,6 +463,19 @@ async fn json_body(req: Request<axum::body::Body>) -> Result<MediaPayload, Respo
         request_id: body.request_id,
         allow_buffer: body.allow_buffer,
     })
+}
+
+/// Streaming cap guard: append `chunk` unless it would push `buf` past
+/// `cap` — an oversized upload is rejected BEFORE it is fully buffered.
+fn push_capped(buf: &mut Vec<u8>, chunk: &[u8], cap: usize) -> Result<(), String> {
+    if buf.len() + chunk.len() > cap {
+        return Err(format!(
+            "multipart media field exceeds the {} MiB cap",
+            cap / (1024 * 1024)
+        ));
+    }
+    buf.extend_from_slice(chunk);
+    Ok(())
 }
 
 /// multipart `to`, `<kind>` (binary), optional `file_name`, `text`,
@@ -513,15 +533,12 @@ async fn multipart_body<S: Send + Sync>(
                 loop {
                     match field.chunk().await {
                         Ok(Some(chunk)) => {
-                            // Cap while streaming: reject BEFORE an
-                            // oversized upload is fully buffered.
-                            if buf.len() + chunk.len() > FILE_MAX_BYTES * 4 {
-                                return Err(err_resp(
-                                    StatusCode::BAD_REQUEST,
-                                    "multipart field exceeds the 400 MiB hard limit",
-                                ));
+                            // Cap while streaming at the binary media cap:
+                            // reject BEFORE an oversized upload is fully
+                            // buffered.
+                            if let Err(e) = push_capped(&mut buf, &chunk, FILE_MAX_BYTES) {
+                                return Err(err_resp(StatusCode::BAD_REQUEST, e));
                             }
-                            buf.extend_from_slice(&chunk);
                         }
                         Ok(None) => break,
                         Err(e) => {
@@ -918,6 +935,69 @@ mod tests {
         assert_eq!(flushed.len(), 1);
         assert_eq!(flushed[0]["message_id"], 99);
         assert_eq!(flushed[0]["delivery_stage"], "pulled");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn multipart_streaming_guard_caps_before_full_buffer() {
+        // The guard mechanics with a small stand-in cap (production passes
+        // FILE_MAX_BYTES): the offending chunk is rejected before it is
+        // buffered.
+        let mut buf = Vec::new();
+        let cap = 16;
+        assert!(push_capped(&mut buf, &[7u8; 10], cap).is_ok());
+        assert_eq!(buf.len(), 10);
+        assert!(push_capped(&mut buf, &[0u8; 7], cap).is_err());
+        assert_eq!(buf.len(), 10, "nothing past the cap was buffered");
+        assert!(push_capped(&mut buf, &[1u8; 6], cap).is_ok());
+        assert_eq!(buf.len(), 16);
+    }
+
+    #[tokio::test]
+    async fn buffered_media_fails_honestly_and_queues_nothing() {
+        let (state, dir, _fake, client) = app_with_contact().await;
+        let engine = state.engine().expect("engine");
+        engine
+            .contacts
+            .record_sends("user-1", crate::store::contacts::DeliveryStatus::Normal, 10)
+            .expect("counter");
+        // Quota exhausted (Buffer decision): the media send fails with 502
+        // even with allow_buffer on — bytes-less media pendings would wedge
+        // the flush queue.
+        let b64 = base64::engine::general_purpose::STANDARD.encode(b"tiny");
+        let r = client
+            .post_json(
+                "/api/v1/send/image",
+                Some(TEST_TOKEN),
+                json!({"to":"user-1","image_b64": b64, "file_name":"a.png"}),
+            )
+            .await;
+        assert_eq!(r.status, 502);
+        assert_eq!(r.json()["ok"], false);
+        assert!(
+            r.json()["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("media cannot be buffered"),
+            "{}",
+            r.json()["error"]
+        );
+        // allow_buffer=false gets the same honest 502 (not a 400 refusal).
+        let r = client
+            .post_json(
+                "/api/v1/send/image",
+                Some(TEST_TOKEN),
+                json!({"to":"user-1","image_b64": b64, "allow_buffer": false}),
+            )
+            .await;
+        assert_eq!(r.status, 502);
+        assert_eq!(r.json()["ok"], false);
+        // The pending queue has no entry: pull reports an empty queue.
+        let r = client
+            .post_json("/api/v1/pull", Some(TEST_TOKEN), json!({"to":"Alice"}))
+            .await;
+        assert_eq!(r.status, 200);
+        assert_eq!(r.json()["stopped_reason"], "queue_empty");
         std::fs::remove_dir_all(dir).ok();
     }
 

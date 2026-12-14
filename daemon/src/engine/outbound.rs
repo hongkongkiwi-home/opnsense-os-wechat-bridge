@@ -1,7 +1,8 @@
 //! Outbound path (§Task 2.5): resolve `to` → gate reserve → send
 //! (single-flight per contact + global spacing, typing hook around long
-//! texts) → register result → bus + webhook fan-out. Buffered media flush
-//! lands with the Phase 3 send API; today only text pendings flush.
+//! texts) → register result → bus + webhook fan-out. Buffer decisions queue
+//! text pendings only — media sends fail honestly (bytes-less pendings
+//! would wedge the flush queue).
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, Weak};
@@ -340,8 +341,9 @@ impl Engine {
     /// idempotency and fan-out as [`Self::send_text`], with the CDN upload
     /// pipeline in place of chunked text. Warn decisions still count the
     /// send (no footer text is appended to binary payloads). Buffer
-    /// decisions queue a metadata entry — flushing media pendings is not
-    /// implemented yet, so buffered media rides the 168 h media TTL.
+    /// decisions FAIL the send (regardless of `allow_buffer`): a media
+    /// pending would be bytes-less metadata the flush path can never
+    /// deliver, so honest failure beats a queue entry that wedges flush.
     pub async fn send_media(self: &Arc<Self>, req: MediaSendRequest<'_>) -> SendResponse {
         let user_id = match self.contacts.find_to(req.to_query) {
             Ok(user_id) => user_id,
@@ -390,55 +392,25 @@ impl Engine {
             }
         }
         match self.gate.reserve(&user_id) {
-            Decision::Buffer { reason } => {
-                if !req.allow_buffer {
-                    if let Some(request_id) = req.request_id {
-                        self.gate
-                            .record_request_id(request_id, &fp, DeliveryStage::Discarded, false);
-                    }
-                    return SendResponse::Refused { blocked_reason: reason };
-                }
-                let payload = serde_json::json!({
-                    "file_name": req.file_name,
-                    "size": req.data.len(),
-                    "note": "media buffered; media flush is not supported yet",
-                });
-                let entry = match self.gate.buffer(
-                    &user_id,
-                    kind_word,
-                    payload,
-                    req.source,
-                    reason,
-                    req.request_id,
-                    Some(&fp),
-                    false,
-                ) {
-                    Ok(entry) => entry,
-                    Err(e) => return SendResponse::Failed { error: e.to_string() },
-                };
-                let stage = DeliveryStage::Buffered { entry_id: entry.id.clone() };
+            Decision::Buffer { .. } => {
+                // Buffering media would queue bytes-less metadata (the
+                // flush path resends payload text only), so the send fails
+                // honestly — regardless of allow_buffer — instead of
+                // wedging the flush queue with an entry it can never
+                // deliver. The stage is recorded as Discarded so a
+                // request_id replay surfaces "previously refused or
+                // discarded" (HTTP mapping: Failed -> 502).
                 if let Some(request_id) = req.request_id {
-                    self.gate.record_request_id(request_id, &fp, stage, true);
+                    self.gate.record_request_id(
+                        request_id,
+                        &fp,
+                        DeliveryStage::Discarded,
+                        false,
+                    );
                 }
-                let _ = self.bus.send(Event::DeliveryBuffered {
-                    to: user_id.clone(),
-                    entry_id: entry.id.clone(),
-                });
-                self.webhook.emit(
-                    "delivery.buffered",
-                    None,
-                    serde_json::json!({
-                        "event": "delivery.buffered",
-                        "account_id": self.account_id,
-                        "to": user_id,
-                        "entry_id": entry.id,
-                        "blocked_reason": reason,
-                        "timestamp": crate::store::unix_now(),
-                    }),
-                );
-                SendResponse::Buffered {
-                    entry_id: entry.id,
-                    blocked_reason: reason,
+                SendResponse::Failed {
+                    error: "media cannot be buffered yet; retry when the contact replies"
+                        .to_string(),
                 }
             }
             decision @ (Decision::Allow | Decision::Warn) => {

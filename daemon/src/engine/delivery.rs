@@ -130,6 +130,10 @@ pub enum FlushStop {
 pub struct FlushReport {
     /// (entry_id, message_id) of every message that went out.
     pub flushed: Vec<(String, u64)>,
+    /// Entries skipped as unflushable (bytes-less media metadata, empty
+    /// text): discarded with a `send_error` payload note and a Failed
+    /// stage, then the flush continued past them.
+    pub discarded: Vec<String>,
     pub stopped_reason: Option<FlushStop>,
 }
 
@@ -338,7 +342,10 @@ impl OutboundGate {
     /// parity, delivery.py): `reserve` is consulted per entry — the Warn
     /// entry carries [`WARN_FOOTER`], a Buffer decision (quota_10, or
     /// muted with the same semantics) stops the flush with
-    /// [`FlushStop::Quota10`] and the entry stays Pending.
+    /// [`FlushStop::Quota10`] and the entry stays Pending. Unflushable
+    /// entries (bytes-less media metadata, empty text) are discarded with
+    /// a `send_error` note and skipped so one bad entry cannot wedge the
+    /// queue; genuine send failures on text entries still stop the flush.
     pub async fn flush<F>(&self, user_id: &str, budget: usize, spacing: Duration, mut sender: F) -> FlushReport
     where
         F: FnMut(PendingEntry) -> BoxFuture<'static, SendOutcome> + Send,
@@ -353,6 +360,24 @@ impl OutboundGate {
             if i >= budget {
                 report.stopped_reason = Some(FlushStop::Budget);
                 break;
+            }
+            // Bytes-less entries (media metadata, empty text) cannot be
+            // resent by the text flush path: discard the entry with a
+            // send_error note and CONTINUE to the next one instead of
+            // FlushStop::Failed breaking the queue.
+            let text = entry.payload.get("text").and_then(serde_json::Value::as_str);
+            if entry.kind != "text" || text.is_none_or(str::is_empty) {
+                let reason = format!("pending kind '{}' is not flushable yet", entry.kind);
+                let note = serde_json::Value::String(reason.clone());
+                let _ = self.pending.update(&entry.id, |e| {
+                    e.state = PendingState::Discarded;
+                    e.blocked_reason = Some(BlockedReason::SendError);
+                    e.payload["send_error"] = note.clone();
+                    true
+                });
+                self.record_stage(&entry.id, DeliveryStage::Failed { error: reason });
+                report.discarded.push(entry.id);
+                continue;
             }
             let warned = match self.reserve(user_id) {
                 Decision::Allow => false,
@@ -839,6 +864,37 @@ mod tests {
         let _ = std::fs::remove_dir_all(&fx2.dir);
         let _ = std::fs::remove_dir_all(&fx3.dir);
         let _ = std::fs::remove_dir_all(&fx4.dir);
+    }
+
+    #[tokio::test]
+    async fn flush_skips_unflushable_entry_and_continues() {
+        // A hypothetical bytes-less media entry (legacy queue state) ahead
+        // of a queued text: the flush must discard the bad entry (send_error
+        // note) and still flush the text instead of stopping the queue.
+        let fx = fixture(true);
+        let user = "fu@im.wechat";
+        fx.gate.buffer(user, "image", serde_json::json!({"size": 3}), "api", BlockedReason::Quota10, None, None, false).unwrap();
+        fx.gate.buffer(user, "text", serde_json::json!({"text": "after"}), "api", BlockedReason::Quota10, None, None, false).unwrap();
+        let sender = box_sender(VecDeque::from(vec![sent(9)]));
+        let report = fx.gate.flush(user, 10, Duration::ZERO, sender).await;
+        assert_eq!(report.flushed.len(), 1, "text after the bad entry flushed");
+        assert_eq!(report.discarded.len(), 1, "the unflushable entry was skipped");
+        assert_eq!(report.stopped_reason, None);
+        let states = fx.gate.pending.list(|_| true);
+        let bad = states.iter().find(|e| e.kind == "image").expect("image entry");
+        assert_eq!(bad.state, PendingState::Discarded);
+        assert_eq!(bad.blocked_reason, Some(BlockedReason::SendError));
+        assert!(
+            bad.payload["send_error"].as_str().unwrap_or("").contains("not flushable"),
+            "send_error note recorded: {:?}",
+            bad.payload
+        );
+        assert!(matches!(fx.gate.stage_of(&bad.id), Some(DeliveryStage::Failed { .. })));
+        assert_eq!(
+            states.iter().find(|e| e.kind == "text").map(|e| e.state),
+            Some(PendingState::Pulled)
+        );
+        let _ = std::fs::remove_dir_all(&fx.dir);
     }
 
     #[test]
