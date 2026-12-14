@@ -383,8 +383,23 @@ local 24 h timer — yuuouu ≥1.4.0 behavior):
 - Outbound sends are **never auto-retried** on timeout/uncertain (server may have delivered despite
   no ack — double-send is worse than loss; muse's documented rule). `uncertain` state is surfaced
   via `/api/v1/delivery?id=…`.
-- Sends to one contact are serialized (single-flight per contact, global spacing default 150 ms;
-  chunked texts split at 4000 chars, 1800/2000 warning thresholds like Hermes where configured).
+- Sends to one contact are serialized (single-flight per contact, global spacing default 300 ms;
+  chunked texts split at 4000 chars — configurable — and **every chunk counts** toward the contact's
+  limit, matching upstream message counting; `uncertain` outcomes also count conservatively
+  (delivered-assumption, yuuouu ≥1.4.0 semantics) so the warning footer can never repeat inside a
+  window).
+
+Review amendments (Phase 2 implementation):
+- **Flush re-checks the limit**: buffered flush consults `reserve` per entry — a Warn entry carries
+  the footer, a refilled quota stops the flush (`FlushStop::Quota10`, entry stays Pending); auto-flush
+  budget defaults to 20.
+- **Idempotency claims intent before sending** (muse send-ledger parity): duplicate `request_id`s can
+  never double-send, even across crashes mid-send.
+- **TTL sweeper runs in the engine loop** (default 600 s, `0` disables) and also prunes terminal
+  pending entries older than 168 h.
+- **Webhook queue is bounded**: max 8 in-flight deliveries, queue cap 256 with drop-oldest + error
+  log; at process shutdown queued-but-undelivered events are dropped (SSE/journal remain the
+  replay source) — bounded-loss by design, matching the plan's "drop with a logged error".
 
 ## Canonical HTTP API (`/api/v1`)
 
