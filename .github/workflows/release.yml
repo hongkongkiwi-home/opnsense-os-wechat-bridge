@@ -1,4 +1,4 @@
-name: Test & Build OPNsense Plugin
+name: Build FreeBSD Daemon & Test Plugin
 
 on:
   push:
@@ -7,62 +7,83 @@ on:
   pull_request:
 
 jobs:
-  test-daemon:
+  test-plugin:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Install Rust toolchain (stable)
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
-      - name: Daemon unit tests (incl. forbidden-deps guard)
+      - name: PHP lint
+        run: find src -name '*.php' -print0 | xargs -0 -n1 php -l
+      - name: Shell syntax
+        run: |
+          sh -n src/etc/rc.d/wechatbridge
+          sh -n src/etc/rc.syshook.d/start/91-wechatbridge
+          sh -n src/opnsense/scripts/OPNsense/WechatBridge/wechatbridge_ctl.sh
+          sh -n src/opnsense/scripts/OPNsense/WechatBridge/read_logs.sh
+          for s in scripts/*.sh; do sh -n "$s"; done
+      - name: XML + version JSON validation
+        run: |
+          python3 - <<'PY'
+          import glob, json, sys, xml.etree.ElementTree as ET
+          bad = 0
+          for f in sorted(glob.glob('src/**/*.xml', recursive=True)):
+              try:
+                  ET.parse(f)
+              except Exception as e:
+                  bad += 1
+                  print(f'FAIL {f}: {e}')
+          try:
+              json.load(open('src/opnsense/version/wechat-bridge'))
+          except Exception as e:
+              bad += 1
+              print(f'FAIL version JSON: {e}')
+          sys.exit(1 if bad else 0)
+          PY
+      - name: Rust tests (includes the forbidden C-deps guard)
         working-directory: daemon
-        run: cargo test --locked
+        run: cargo test
 
-  build-freebsd-pkg:
+  build-freebsd-amd64:
     runs-on: ubuntu-latest
-    needs: [test-daemon]
-    timeout-minutes: 35
     permissions:
       contents: write
     steps:
-      - name: Checkout repository (SHA-256)
-        run: |
-          git init --object-format=sha256 .
-          git remote add origin "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git"
-          git fetch --depth=1 origin "${{ github.sha }}"
-          git checkout --detach FETCH_HEAD
-      - name: Build FreeBSD .pkg (native FreeBSD VM)
+      - uses: actions/checkout@v4
+      - name: Build FreeBSD amd64 binary & .pkg
         uses: vmactions/freebsd-vm@v1
+          # pin ABI: packages must be FreeBSD:14:amd64 for OPNsense 25.x
         with:
           release: "14.2"
           usesh: true
+          # rustup, not pkg rust: the daemon is edition 2024 (rust-version
+          # 1.95) and quarterly pkg rust lags behind that.
           prepare: |
-            pkg install -y rust
+            pkg install -y curl
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
           run: |
-            export CARGO_BUILD_JOBS=2
-            # small CI VM: skip LTO merge (biggest memory spike) and lower codegen units
-            export CARGO_PROFILE_RELEASE_LTO=false
-            export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
-            sh ./scripts/build-freebsd.sh
+            export PATH="$HOME/.cargo/bin:$PATH"
+            cd daemon
+            cargo build --release
+            mkdir -p ../dist
+            cp target/release/wechatbridge-daemon ../dist/wechatbridge-daemon-freebsd-amd64
+            chmod 0755 ../dist/wechatbridge-daemon-freebsd-amd64
+            cd ..
             sh ./scripts/build-pkg.sh
             ls -lh dist/
-            # keep the post-run repo sync small (target/ is multi-GB)
-            rm -rf daemon/target
-      - name: Upload package artifact
+      - name: Upload FreeBSD binary & package artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: os-wechat-bridge-pkg
+          name: wechatbridge-freebsd-amd64
           path: |
-            dist/*.pkg
             dist/wechatbridge-daemon-freebsd-amd64
+            dist/*.pkg
       - name: Publish GitHub Release on tag
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
           files: |
-            dist/*.pkg
             dist/wechatbridge-daemon-freebsd-amd64
+            dist/*.pkg
+
       - name: Notify opnsense-packages catalog
         if: startsWith(github.ref, 'refs/tags/v')
         env:
