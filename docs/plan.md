@@ -1190,6 +1190,60 @@ Commit `feat(plugin): multi-account UI`.
 5. smartone-aon delivery mode: wechat-only, or dual-delivery (WhatsApp + WeChat) with per-destination
    enable flags? Decided in the smartone repo; this bridge is agnostic.
 
+## Ecosystem survey (2026-12-15) — parity check + follow-ups
+
+Surveyed the 9 reference clones (all at upstream HEAD) plus the active GitHub iLink ecosystem
+(openilink/openilink-hub ★1627, corespeed-io/wechatbot ★719, epiral/weixin-bot ★488,
+qufei1993/cc-weixin ★155, Cp0204/WeClawBot-API ★72, anyhui/agent2wechat, lith0924/wechat-ilink-sdk-java,
+photon-hq/wechat-ilink-client). Raw protocol: full parity confirmed — the 9 upstream endpoints
++ CDN upload/download pipeline are all implemented; no daemon exposes more of the protocol itself.
+
+Verified NON-gaps (already in the daemon, cited): webhook schema adapters
+grafana/github/uptimekuma/bark/generic (api/webhooks_adapters.rs), per-contact typing-ticket cache
+with 540 s TTL + getconfig-on-miss (ilink/typing.rs, muse parity), QR auto-refresh ≤3
+(ilink/login.rs), session restore on restart (main.rs), typing start/stop (api/send.rs
+`state:start|stop`), inbound voice STT transcript (types.rs voice_item.text), CDN media
+download/decrypt (ilink/media.rs), echo delivery confirmation, webhook HMAC signing, uint64 id
+string parsing. Outbound voice static 400 is CORRECT (muse/hermes/openclaw all report upstream
+accepts but silently drops; the Java SDK "voice support" fails the same way invisibly).
+
+Landed from the survey:
+- `POST /api/send_voice` + `POST /api/send_reference` yuuouu compat routes (commit 5e22699).
+- `ilink/bot/msg/notifystart|notifystop` around the poll lifecycle (commit 196fb8e).
+
+Follow-up tasks (ranked, with source evidence):
+
+1. **Acctweb real-name verification flow** — for `need_verifycode`/
+   `confirmed_but_need_verifycode`/`binded_redirect` logins WeChat may demand real-name auth:
+   `GET weixin110.qq.com/security/acct/botrealnameverifycgi?step=get_auth_url` →
+   `{bot_spam_ticket, auth_url, expire_time}`, poll `step=query_auth_result&bot_spam_ticket=…`
+   → `auth_status`; the ticket is then fed to the second `get_bot_qrcode` POST. Evidence:
+   openclaw src/auth/bot-spam-ticket.ts:12-113, src/auth/login-qr.ts:174-189, docs/protocol.md:140-209.
+   Expose: `/api/v1/qr/verify_auth_url` + wire into login.rs states.
+2. **Quote resolution service** — inbound `ref_msg` carries only ids + `partial_text
+   {start,end,startindex,endindex,quotemd5}`; resolve against a local msg_id→{text,media_path}
+   cache with `svr_id→msg_id` map, 30-day TTL, quotemd5 verification. Evidence: muse
+   ilink.py:87-89,1064-1148; openclaw src/messaging/partial-quote.ts:27-59, quote-store.ts:103-106;
+   hermes adapter.py:572-608 (4 ref_msg shapes, degrade to `[引用: msg <id>]` markers). Daemon
+   currently surfaces raw ref_msg JSON only. Enrich webhook/SSE/message payloads with
+   `quoted_text`/`quoted_media`.
+3. **Session self-alerts** — configurable `alert_to` contact; deliver `ilink_unreachable` /
+   `session_expired` / `recovered` over the bot itself (filehelper default). Evidence: wx-bot
+   packages/core/src/alerts.ts:12-16,78-85. Careful: after real expiry the bot cannot send —
+   alert on unreachable/recovered and on the pre-expiry stale window.
+4. **Delivery overflow compat fields** — yuuouu `/api/delivery` also returns
+   `pending_message_id`, `overflow_session_id` (yuuouu api_handlers.py:660-683); our delivery
+   envelope has stage + blocked_reason already. Add the two fields for strict parity.
+5. **SILK decode (deferred)** — inbound `.silk` served verbatim; full playback needs a SILK v3
+   decoder. No maintained pure-Rust decoder exists; house zero-C-dependency rule blocks
+   pilk/silk-wasm (C/WASM). Keep serving `voice_item.text` (Tencent STT) as the transcript of
+   record; revisit only if a credible pure-Rust decoder appears.
+
+Negative space (do NOT build): contacts browsing, group/room messaging, Moments — the iLink
+bot protocol has no such endpoints and cannot read the main account's chats (muse-wechat-ilink-skill
+SKILL.md:23,172; agent2wechat README "只服务绑定者本人"). Group/mention features seen in
+WeChatFerry-class projects are Windows hook-based and out of scope by design.
+
 ## Execution
 
 Hand off to implementation with the subagent-driven loop: execute phases in order, one task per
