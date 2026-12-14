@@ -49,7 +49,7 @@ API. Facade business errors answer HTTP 200/4xx/5xx with the upstream
 | `/ilink/bot/sendmessage` | POST | Text sends through the engine's outbound path (10-limit, idempotency, spacing). |
 | `/ilink/bot/getconfig` | POST | Verbatim passthrough (typing ticket; per bot session). |
 | `/ilink/bot/sendtyping` | POST | Verbatim passthrough. |
-| `/ilink/bot/getuploadurl` | POST | Verbatim passthrough — upload the ciphertext to the returned CDN URL yourself (`POST`, `application/octet-stream`). |
+| `/ilink/bot/getuploadurl` | POST | Fail fast: `{"ret":-1,"errmsg":"media not supported via facade; upload+send via POST /api/v1/send/{image|video|file}"}`. Media goes through the canonical `/api/v1/send/{image\|video\|file}` routes with the plaintext bytes. |
 | `/ilink/bot/msg/notifystart` `/ilink/bot/msg/notifystop` (+ `/ilink/msg/notifystart` `/ilink/msg/notifystop`) | POST | `{"ret":0,"errmsg":""}` no-ops (openclaw lifecycle pings; the daemon already drives the upstream notify endpoints around its own poll loop). |
 | `/ilink/bot/get_bot_qrcode` | GET/POST | HTTP 409 `{"ret":-1,"errmsg":"already logged in via bridge; use POST /api/v1/ilink/apps"}`. When no session exists, the real upstream endpoint is proxied verbatim (rare path — recovery logins happen on the router GUI). |
 | `/ilink/bot/get_qrcode_status` | GET/POST | Same gate; proxy honors `qrcode` and optional `verify_code`. |
@@ -73,7 +73,7 @@ Response mirrors upstream:
  "msgs":[{ "seq": 12, "message_id": 18446744073709551000, "from_user_id":"…@im.wechat",
            "message_type":1, "message_state":2, "item_list":[…], "context_token":"…", "…":"verbatim upstream JSON" }],
  "get_updates_buf":"wbj1.12.1a2b3c4d",
- "longpolling_timeout_ms":5000}
+ "longpolling_timeout_ms":25000}
 ```
 
 Semantics (identical to the upstream contract clients already implement):
@@ -91,8 +91,9 @@ Semantics (identical to the upstream contract clients already implement):
 - At most **50 entries per response**; page forward by sending the returned
   buf back.
 - When nothing new exists the daemon **holds the request up to 25 s**
-  (long poll) and then returns the empty echo. `longpolling_timeout_ms:5000`
-  is the suggested client timeout.
+  (long poll) and then returns the empty echo.
+  `longpolling_timeout_ms` echoes the **actual hold budget** (25000) —
+  use it as the client abort timeout for the poll.
 - **Offline replay:** a client that was down collects everything published
   while it was away on its next poll — the cursor names the last consumed
   journal seq. Retention is the inbound journal cap (5 MB × 2 generations,
@@ -127,13 +128,17 @@ curl -s -X POST http://<router>:9511/ilink/bot/sendmessage \
     pending queue and flushes when the user replies or on
     `POST /api/v1/pull {"to":…}`. Retrying with the SAME `client_id` is safe
     (idempotent); with a new one it would queue a duplicate.
-  - refused/failed → `{"ret":-2,"errmsg":"…"}`.
+  - refused/failed → `{"ret":-1,"errmsg":"…"}` — deterministic refusals
+    (unknown contact, media items, idempotency conflict, hard send failure)
+    all answer `ret:-1`. `ret:-2` is reserved for throttle-shaped outcomes
+    and is not produced by the facade.
 - **Never auto-retry an ambiguous send** (transport timeout): the bridge
   already implements the no-retry rule; clients should surface the failure.
 - Text only: `item_list` entries with non-text items answer
-  `ret:-2`. Media goes through `/ilink/bot/getuploadurl` (passthrough) and
-  the canonical `POST /api/v1/send/image|video|file` with the plaintext
-  bytes, or upload to the CDN directly and deliver via the canonical API.
+  `ret:-1`. Media goes through the canonical
+  `POST /api/v1/send/image|video|file` with the plaintext
+  bytes (the facade's `getuploadurl` fails fast), or upload to the CDN
+  directly and deliver via the canonical API.
 
 ## 5. Client setup
 

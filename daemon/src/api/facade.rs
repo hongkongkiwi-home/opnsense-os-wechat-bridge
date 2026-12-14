@@ -36,8 +36,6 @@ use super::SharedState;
 
 /// Max msgs per getupdates response (§Task 6.2).
 const FACADE_BATCH: usize = 50;
-/// Suggested client re-poll delay (§Task 6.2 response field).
-const FACADE_LONGPOLL_MS: u64 = 5000;
 /// Fallback wake while holding: the engine bus is the primary signal.
 const HOLD_TICK: Duration = Duration::from_secs(1);
 
@@ -195,7 +193,12 @@ pub async fn getupdates(
         "ret": 0,
         "msgs": msgs,
         "get_updates_buf": minted,
-        "longpolling_timeout_ms": FACADE_LONGPOLL_MS,
+        // The ACTUAL hold budget (the same atomic the hold reads): clients
+        // (hermes) adopt it as their abort timeout — a const here would
+        // abort mid-hold polls early and degrade quiet polls to backoff.
+        "longpolling_timeout_ms": state
+            .facade_hold_ms
+            .load(std::sync::atomic::Ordering::Relaxed),
     }))
     .into_response()
 }
@@ -287,16 +290,19 @@ fn map_send(resp: &SendResponse) -> Value {
         SendResponse::Direct { message_id, .. } => sent(*message_id),
         SendResponse::Buffered { .. } => json!({"ret": 0, "errmsg": "buffered"}),
         SendResponse::AcceptedUnconfirmed => json!({"ret": 0, "errmsg": "unconfirmed"}),
+        // Deterministic refusals map to ret:-1 (hermes-class clients treat
+        // -2 as rate-limit and burn 4 backoff retries); -2 stays reserved
+        // for genuinely throttle-shaped outcomes.
         SendResponse::Refused { blocked_reason } => json!({
-            "ret": -2,
+            "ret": -1,
             "errmsg": format!(
                 "refused ({})",
                 super::send::blocked_reason_code(blocked_reason)
             ),
         }),
-        SendResponse::Failed { error } => json!({"ret": -2, "errmsg": error}),
+        SendResponse::Failed { error } => json!({"ret": -1, "errmsg": error}),
         SendResponse::IdempotencyConflict => json!({
-            "ret": -2,
+            "ret": -1,
             "errmsg": "client_id was already used with a different payload",
         }),
         SendResponse::Replayed { stage, buffered } => match stage {
@@ -311,10 +317,10 @@ fn map_send(resp: &SendResponse) -> Value {
                 json!({"ret": 0, "errmsg": "unconfirmed"})
             }
             DeliveryStage::Discarded => json!({
-                "ret": -2,
+                "ret": -1,
                 "errmsg": "request was previously refused or discarded",
             }),
-            DeliveryStage::Failed { error } => json!({"ret": -2, "errmsg": error}),
+            DeliveryStage::Failed { error } => json!({"ret": -1, "errmsg": error}),
         },
     }
 }
@@ -324,7 +330,8 @@ fn map_send(resp: &SendResponse) -> Value {
 /// the engine idempotency key, per-contact single-flight, context_token
 /// substituted from contacts). `message_type`/`message_state` are
 /// normalized upstream-side; only text items are supported (media clients
-/// upload via getuploadurl themselves — see docs/facade.md).
+/// send via the canonical `POST /api/v1/send/{image|video|file}` —
+/// getuploadurl fails fast, see docs/facade.md).
 pub async fn sendmessage(
     State(state): State<SharedState>,
     Extension(_caller): Extension<Caller>,
@@ -342,7 +349,7 @@ pub async fn sendmessage(
         .trim()
         .to_string();
     if to.is_empty() {
-        return (StatusCode::OK, Json(json!({"ret": -2, "errmsg": "missing to_user_id"})))
+        return (StatusCode::OK, Json(json!({"ret": -1, "errmsg": "missing to_user_id"})))
             .into_response();
     }
     let mut texts: Vec<&str> = Vec::new();
@@ -369,16 +376,16 @@ pub async fn sendmessage(
     }
     if media_items > 0 {
         return (StatusCode::OK, Json(json!({
-            "ret": -2,
+            "ret": -1,
             "errmsg": "media items are not supported on the facade send path; \
-                       upload via /ilink/bot/getuploadurl and send through the canonical API",
+                       send via the canonical POST /api/v1/send/{image|video|file}",
         })))
         .into_response();
     }
     if texts.is_empty() {
         return (
             StatusCode::OK,
-            Json(json!({"ret": -2, "errmsg": "empty item_list (no text_item)"})),
+            Json(json!({"ret": -1, "errmsg": "empty item_list (no text_item)"})),
         )
             .into_response();
     }
@@ -458,21 +465,18 @@ pub async fn sendtyping(
     .await
 }
 
-/// POST /ilink/bot/getuploadurl — verbatim passthrough: the client uploads
-/// to the CDN directly afterwards (§Task 6.3, no response rewriting — the
-/// hex-string aeskey form is what clients send and expect back).
-pub async fn getuploadurl(
-    State(state): State<SharedState>,
-    Extension(_caller): Extension<Caller>,
-    bytes: Bytes,
-) -> Response {
-    forward_json(
-        &state,
-        "/ilink/bot/getuploadurl",
-        parse_body(&bytes),
-        crate::ilink::media::UPLOAD_URL_TIMEOUT,
-    )
-    .await
+/// POST /ilink/bot/getuploadurl — fail fast: a verbatim passthrough would
+/// have clients upload ciphertext to the CDN only to be refused at
+/// sendmessage (the facade send path is text-only). Media goes through the
+/// canonical `POST /api/v1/send/{image|video|file}` with plaintext bytes
+/// (§docs/facade.md §4). QR passthroughs stay untouched.
+pub async fn getuploadurl() -> Response {
+    (StatusCode::OK, Json(json!({
+        "ret": -1,
+        "errmsg": "media not supported via facade; \
+                   upload+send via POST /api/v1/send/{image|video|file}",
+    })))
+    .into_response()
 }
 
 // ── Notify + QR (§Task 6.3) ──────────────────────────────────────────────
@@ -730,7 +734,9 @@ mod tests {
         assert_eq!(s3, 200);
         assert_eq!(v3["msgs"].as_array().unwrap().len(), 0);
         assert_eq!(v3["get_updates_buf"].as_str().unwrap(), buf1);
-        assert_eq!(v3["longpolling_timeout_ms"], 5000);
+        // The field echoes the ACTUAL hold budget (facade_app sets 300 ms),
+        // not a const — hermes adopts it as its abort timeout.
+        assert_eq!(v3["longpolling_timeout_ms"], 300);
         std::fs::remove_dir_all(dir).ok();
     }
 
@@ -945,7 +951,8 @@ mod tests {
     #[tokio::test]
     async fn sendmessage_rejects_bad_targets_and_media_items() {
         let (_engine, _state, dir, addr, token, _fake) = facade_app().await;
-        // Unknown contact → engine Failed → ret -2.
+        // Unknown contact → engine Failed → deterministic refusal (ret -1;
+        // -2 is reserved for throttle-shaped outcomes).
         let (s, v) = post_facade(
             addr,
             &token,
@@ -954,23 +961,23 @@ mod tests {
         )
         .await;
         assert_eq!(s, 200);
-        assert_eq!(v["ret"], -2);
+        assert_eq!(v["ret"], -1);
         // Media item → documented refusal.
         let mut env = send_envelope("peer@im.wechat", "hi", "cid-2", None);
         env["msg"]["item_list"][0] = json!({"type": 2, "image_item": {"mid_size": 10}});
         let (_s, v2) = post_facade(addr, &token, "/ilink/bot/sendmessage", env).await;
-        assert_eq!(v2["ret"], -2);
+        assert_eq!(v2["ret"], -1);
         assert!(v2["errmsg"].as_str().unwrap().contains("media"));
-        // Missing to_user_id → ret -2.
+        // Missing to_user_id → ret -1.
         let mut env3 = send_envelope("", "hi", "cid-3", None);
         env3["msg"]["to_user_id"] = json!("");
         let (_s, v3) = post_facade(addr, &token, "/ilink/bot/sendmessage", env3).await;
-        assert_eq!(v3["ret"], -2);
+        assert_eq!(v3["ret"], -1);
         std::fs::remove_dir_all(dir).ok();
     }
 
     #[tokio::test]
-    async fn typing_and_upload_pass_through_verbatim() {
+    async fn typing_passes_through_and_getuploadurl_fails_fast() {
         let (_engine, _state, dir, addr, token, fake) = facade_app().await;
         // sendtyping: forwarded verbatim; upstream answer passed back.
         fake.push_ok(&json!({"ret": 0, "errmsg": ""}));
@@ -987,12 +994,10 @@ mod tests {
         assert!(req.url.ends_with("/ilink/bot/sendtyping"), "{}", req.url);
         assert_eq!(req.body_json(), typing_req, "body forwarded verbatim");
 
-        // getuploadurl: verbatim passthrough (client uploads to CDN itself).
-        fake.push_ok(&json!({
-            "upload_param": "up",
-            "upload_full_url": "https://novac2c.cdn.weixin.qq.com/c2c/upload",
-            "ret": 0,
-        }));
+        // getuploadurl: fail fast, NO upstream call — a passthrough would
+        // have clients upload ciphertext to the CDN only to be refused at
+        // sendmessage. Media goes through POST /api/v1/send/{image|video|file}.
+        let before = fake.request_count();
         let upload_req = json!({
             "filekey": "0123456789abcdef0123456789abcdef",
             "media_type": 1,
@@ -1004,9 +1009,12 @@ mod tests {
         });
         let (s, v) = post_facade(addr, &token, "/ilink/bot/getuploadurl", upload_req).await;
         assert_eq!(s, 200);
-        assert_eq!(v["upload_param"], "up", "upstream answer verbatim");
-        assert_eq!(v["upload_full_url"], "https://novac2c.cdn.weixin.qq.com/c2c/upload");
-        assert!(fake.last_request().url.ends_with("/ilink/bot/getuploadurl"));
+        assert_eq!(v["ret"], -1);
+        assert_eq!(
+            v["errmsg"],
+            "media not supported via facade; upload+send via POST /api/v1/send/{image|video|file}"
+        );
+        assert_eq!(fake.request_count(), before, "no upstream call");
         std::fs::remove_dir_all(dir).ok();
     }
 
