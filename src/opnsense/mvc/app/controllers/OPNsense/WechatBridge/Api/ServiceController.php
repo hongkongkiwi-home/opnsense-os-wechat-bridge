@@ -30,6 +30,17 @@ class ServiceController extends ApiControllerBase
         return ['ok' => true, 'action' => $cmd];
     }
 
+    /**
+     * Params that still ride configd `%s` interpolation (root sh) are safe
+     * only with this strict charset. Contact display names with spaces do
+     * NOT qualify here — address them by user ID (free text goes through
+     * --text-b64 instead, never through the shell).
+     */
+    private static function safeParam(string $value): bool
+    {
+        return preg_match('/^[A-Za-z0-9_@.:\-]{1,128}$/', $value) === 1;
+    }
+
     public function reconfigureAction(): array
     {
         if (!$this->request->isPost()) {
@@ -83,6 +94,9 @@ class ServiceController extends ApiControllerBase
         if ($loginId === '') {
             return ['ok' => false, 'error' => 'login_id is required'];
         }
+        if (!self::safeParam($loginId)) {
+            return ['ok' => false, 'error' => 'login_id must match [A-Za-z0-9_@.:-]{1,128}'];
+        }
         return $this->runJsonAction('qrstatus', [$loginId]);
     }
 
@@ -95,6 +109,11 @@ class ServiceController extends ApiControllerBase
         $code = (string)$this->request->getPost('code', 'string', '');
         if ($loginId === '' || $code === '') {
             return ['ok' => false, 'error' => 'login_id and code are required'];
+        }
+        foreach (['login_id' => $loginId, 'code' => $code] as $name => $value) {
+            if (!self::safeParam($value)) {
+                return ['ok' => false, 'error' => "{$name} must match [A-Za-z0-9_@.:-]{1,128}"];
+            }
         }
         return $this->runJsonAction('qrverify', [$loginId, $code]);
     }
@@ -116,6 +135,9 @@ class ServiceController extends ApiControllerBase
         if ($to === '') {
             return ['ok' => false, 'error' => 'to is required'];
         }
+        if (!self::safeParam($to)) {
+            return ['ok' => false, 'error' => 'to must match [A-Za-z0-9_@.:-]{1,128} (use the user ID — display names with spaces are not valid here)'];
+        }
         return $this->runJsonAction('pull', [$to]);
     }
 
@@ -129,7 +151,12 @@ class ServiceController extends ApiControllerBase
         if ($to === '' || $text === '') {
             return ['ok' => false, 'error' => 'to and text are required'];
         }
-        return $this->runJsonAction('sendtext', [$to, $text]);
+        if (!self::safeParam($to)) {
+            return ['ok' => false, 'error' => 'to must match [A-Za-z0-9_@.:-]{1,128} (use the user ID — display names with spaces are not valid here)'];
+        }
+        // Free text must never ride configd's `%s` (configd runs root sh):
+        // base64 it and let the daemon decode --text-b64.
+        return $this->runJsonAction('sendtext', [$to, base64_encode($text)]);
     }
 
     public function webhookTestAction(): array
@@ -149,7 +176,8 @@ class ServiceController extends ApiControllerBase
         if ($text === '') {
             return ['ok' => false, 'error' => 'text is required'];
         }
-        return $this->runJsonAction('notify', [$text]);
+        // base64: free text never passes through the configd `%s` shell.
+        return $this->runJsonAction('notify', [base64_encode($text)]);
     }
 
     public function logsAction(): array

@@ -10,6 +10,7 @@ use std::io::Write as _;
 use std::path::Path;
 use std::time::Duration;
 
+use base64::Engine as _;
 use serde_json::{json, Value};
 
 use crate::config::Config;
@@ -130,7 +131,11 @@ pub async fn ctl(
         }
         "send" => {
             let to = opts.get("to").ok_or("send requires --to <contact>")?;
-            let text = opts.get("text").ok_or("send requires --text <text>")?;
+            // Invalid base64 → the one JSON error line + exit 1.
+            let text = match text_arg(&opts, "send") {
+                Ok(t) => t,
+                Err(e) => return fail(out, &e),
+            };
             (
                 http::Method::POST,
                 "/api/v1/send".to_string(),
@@ -138,11 +143,14 @@ pub async fn ctl(
             )
         }
         "notify" => {
-            let text = opts
-                .get("text")
-                .map(|t| t.trim())
-                .filter(|t| !t.is_empty())
-                .ok_or("notify requires --text <text>")?;
+            let text = match text_arg(&opts, "notify") {
+                Ok(t) => t,
+                Err(e) => return fail(out, &e),
+            };
+            let text = text.trim();
+            if text.is_empty() {
+                return fail(out, "notify requires --text <text> or --text-b64 <base64>");
+            }
             let to = notify_recipient(&opts, &cfg);
             (
                 http::Method::POST,
@@ -200,6 +208,23 @@ pub async fn ctl(
     } else {
         Err(String::new()) // empty error: the JSON line already carries it
     }
+}
+
+/// Text from `--text-b64 <base64>` (the configd path: base64 keeps free
+/// text out of the root-sh `%s` interpolation) or plain `--text` (direct
+/// shell users). Invalid base64 or non-UTF-8 → Err; ctl prints the one
+/// JSON error line and exits 1.
+fn text_arg(opts: &HashMap<String, String>, sub: &str) -> Result<String, String> {
+    if let Some(b64) = opts.get("text-b64") {
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(b64.trim().as_bytes())
+            .map_err(|e| format!("invalid --text-b64 (not base64): {e}"))?;
+        return String::from_utf8(bytes)
+            .map_err(|_| "--text-b64 must decode to UTF-8 text".to_string());
+    }
+    opts.get("text")
+        .cloned()
+        .ok_or_else(|| format!("{sub} requires --text <text> or --text-b64 <base64>"))
 }
 
 fn encode(raw: &str) -> String {
@@ -511,6 +536,29 @@ mod tests {
     }
 
     #[test]
+    fn text_arg_b64_roundtrip_and_errors() {
+        use base64::Engine as _;
+        // Multi-word text survives the base64 hop byte-exact (configd path).
+        let mut opts: HashMap<String, String> = HashMap::new();
+        opts.insert(
+            "text-b64".to_string(),
+            base64::engine::general_purpose::STANDARD.encode("two words  and\ttabs"),
+        );
+        assert_eq!(text_arg(&opts, "send").expect("decode"), "two words  and\ttabs");
+        // Plain --text still works for direct shell users.
+        let mut opts: HashMap<String, String> = HashMap::new();
+        opts.insert("text".to_string(), "plain text".to_string());
+        assert_eq!(text_arg(&opts, "notify").expect("plain"), "plain text");
+        // Neither flag → error naming the subcommand.
+        let empty: HashMap<String, String> = HashMap::new();
+        let err = text_arg(&empty, "send").expect_err("missing text");
+        assert!(err.contains("send"), "{err}");
+        // Garbage base64 → error (ctl prints it as one JSON line).
+        opts.insert("text-b64".to_string(), "!!!not-b64".to_string());
+        assert!(text_arg(&opts, "send").is_err());
+    }
+
+    #[test]
     fn output_is_exactly_one_json_line() {
         // Through a real loopback daemon: ctl status prints one line ending
         // in \n, valid JSON, ok:true.
@@ -519,10 +567,14 @@ mod tests {
             .build()
             .expect("rt");
         rt.block_on(async {
-            let (state, dir, _fake) =
+            let (state, dir, fake) =
                 crate::api::testutil::test_state("");
             let engine = crate::api::testutil::build_engine(&state, "acct-1");
-            crate::api::testutil::set_engine(&state, engine);
+            crate::api::testutil::set_engine(&state, engine.clone());
+            engine
+                .contacts
+                .on_inbound("user-1", Some("Alice"), None, Some("ctx-tok"))
+                .expect("seed contact");
             let addr = crate::api::testutil::spawn_app(state).await;
 
             // config.xml pointing at the loopback server + token file.
@@ -568,6 +620,52 @@ mod tests {
             // Unknown subcommand → one JSON error line (never a panic).
             let mut out = Vec::new();
             let args: Vec<String> = ["bogus".to_string()].into_iter().collect();
+            let result = ctl(&args, &config_path, &mut out).await;
+            assert!(result.is_err());
+            let printed = String::from_utf8(out).expect("utf8");
+            let v: Value = serde_json::from_str(printed.trim()).expect("one JSON error line");
+            assert_eq!(v["ok"], false);
+            assert!(printed.matches('\n').count() <= 1);
+
+            // --text-b64 roundtrip: multi-word text must arrive decoded and
+            // byte-exact in the send body the daemon received.
+            let text_b64 = base64::engine::general_purpose::STANDARD.encode("hello wechat, two words");
+            fake.push_json(200, &json!({"ret": 0, "message_id": 7}));
+            let mut out = Vec::new();
+            let args: Vec<String> = [
+                "send".to_string(),
+                "--to".to_string(),
+                "user-1".to_string(),
+                "--text-b64".to_string(),
+                text_b64,
+            ]
+            .into_iter()
+            .collect();
+            let result = ctl(&args, &config_path, &mut out).await;
+            assert!(result.is_ok(), "send failed: {result:?}");
+            let printed = String::from_utf8(out).expect("utf8");
+            let v: Value = serde_json::from_str(printed.trim()).expect("one JSON line");
+            assert_eq!(v["ok"], true);
+            assert_eq!(v["message_id"], 7);
+            // The recorded transport payload carries the decoded multi-word
+            // text: base64 in → decode in ctl → /api/v1/send → engine.
+            let sent = fake.last_request();
+            let body: Value = serde_json::from_slice(&sent.body.expect("send body")).expect("json body");
+            assert_eq!(body["msg"]["to_user_id"], "user-1");
+            assert_eq!(
+                body["msg"]["item_list"][0]["text_item"]["text"],
+                "hello wechat, two words"
+            );
+
+            // Invalid --text-b64 → exactly one JSON error line, exit 1.
+            let mut out = Vec::new();
+            let args: Vec<String> = [
+                "notify".to_string(),
+                "--text-b64".to_string(),
+                "!!!not-b64".to_string(),
+            ]
+            .into_iter()
+            .collect();
             let result = ctl(&args, &config_path, &mut out).await;
             assert!(result.is_err());
             let printed = String::from_utf8(out).expect("utf8");

@@ -398,6 +398,17 @@ mod tests {
     }
 
     #[test]
+    fn env_listen_accepts_ipv6_bracket_form() {
+        // The OPNsense template renders `[addr]:port` when the address is
+        // IPv6; SocketAddr must keep parsing that form (regression pin for
+        // the listen-template fix).
+        let map: HashMap<String, String> =
+            [("WECHAT_LISTEN", "[::1]:9511")].iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        let cfg = Config::from_lookup(|k| map.get(k).cloned()).unwrap();
+        assert_eq!(cfg.listen, "[::1]:9511".parse().unwrap());
+    }
+
+    #[test]
     fn cidr_parsing() {
         let parsed = parse_cidrs("192.168.1.0/24, 10.0.0.5").unwrap();
         assert_eq!(parsed, vec![

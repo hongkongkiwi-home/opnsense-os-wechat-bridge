@@ -3,9 +3,20 @@
 #
 {% if helpers.exists('OPNsense.WechatBridge.general.enabled') and OPNsense.WechatBridge.general.enabled == '1' %}
 {%   set ns = OPNsense.WechatBridge.general %}
+{%   set listen_addr = ns.listen_address|default('0.0.0.0')|trim %}
+{%   set listen_port = ns.listen_port|default('9511')|trim %}
+{%   set data_dir = ns.data_dir|default('/var/db/wechat-bridge')|trim %}
+{%   if ':' in listen_addr %}
+{%     set listen_render = '[' ~ listen_addr ~ ']' %}
+{%   else %}
+{%     set listen_render = listen_addr %}
+{%   endif %}
 wechatbridge_enable="YES"
-export WECHAT_LISTEN="{{ ns.listen_address|default('0.0.0.0')|trim }}:{{ ns.listen_port|default('9511')|trim }}"
-export WECHAT_DATA_DIR="{{ ns.data_dir|default('/var/db/wechat-bridge')|trim }}"
+# IPv6 addresses need the bracketed [addr]:port form for SocketAddr.
+export WECHAT_LISTEN="{{ listen_render }}:{{ listen_port }}"
+export WECHAT_DATA_DIR="{{ data_dir }}"
+# rc.d's mkdir runs against the GUI-configured directory.
+wechatbridge_data_dir="{{ data_dir }}"
 export WECHAT_LOG_LEVEL="{{ ns.log_level|default('info')|trim }}"
 export WECHAT_MARKDOWN_MODE="{{ ns.markdown_mode|default('raw')|trim }}"
 export WECHAT_AUTO_FLUSH="{{ '1' if ns.auto_flush|default('1') == '1' else '0' }}"

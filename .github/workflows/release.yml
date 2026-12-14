@@ -16,7 +16,7 @@ jobs:
       - name: Shell syntax
         run: |
           sh -n src/etc/rc.d/wechatbridge
-          sh -n src/etc/rc.syshook.d/start/91-wechatbridge
+          sh -n src/etc/rc.syshook.d/start/92-wechatbridge
           sh -n src/opnsense/scripts/OPNsense/WechatBridge/wechatbridge_ctl.sh
           sh -n src/opnsense/scripts/OPNsense/WechatBridge/read_logs.sh
           for s in scripts/*.sh; do sh -n "$s"; done

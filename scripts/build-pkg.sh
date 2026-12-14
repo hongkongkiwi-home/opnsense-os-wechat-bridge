@@ -27,7 +27,7 @@ fi
 if [ -d "$REPO_ROOT/src/etc" ] && [ -d "$REPO_ROOT/src/opnsense" ]; then
   cp -R "$REPO_ROOT/src/etc" "$REPO_ROOT/src/opnsense" "$STAGE/usr/local/"
   chmod 0755 "$STAGE/usr/local/etc/rc.d/wechatbridge" \
-             "$STAGE/usr/local/etc/rc.syshook.d/start/91-wechatbridge" \
+             "$STAGE/usr/local/etc/rc.syshook.d/start/92-wechatbridge" \
              "$STAGE/usr/local/opnsense/scripts/OPNsense/WechatBridge/"* 2>/dev/null || true
 else
   echo "==> WARNING: src/etc + src/opnsense not present yet (Phase 5); staging the daemon binary only."
@@ -59,7 +59,7 @@ prefix: "/"
 abi: "${ABI}"
 desc: "OPNsense plugin that hosts an always-on WeChat iLink bridge on the router. The bundled pure-Rust daemon owns the QR-login session and exposes canonical REST + SSE + signed webhook routes, WeChat-Bridge compatible endpoints, and an iLink facade so LAN applications share one router-hosted session."
 scripts: {
-  post-install: "if [ -f /usr/local/etc/rc.d/configd ]; then /usr/local/etc/rc.d/configd restart; fi\nif [ -f /usr/local/opnsense/mvc/script/run_migrations.php ]; then /usr/local/opnsense/mvc/script/run_migrations.php OPNsense/WechatBridge; fi\nif [ -x /usr/local/sbin/configctl ]; then /usr/local/sbin/configctl template reload OPNsense/WechatBridge >/dev/null 2>&1 || true; /usr/local/sbin/configctl template reload OPNsense/Syslog >/dev/null 2>&1 || true; /usr/local/sbin/configctl syslog reload >/dev/null 2>&1 || true; fi\nif [ -f /usr/local/etc/rc.configure_plugins ]; then /usr/local/etc/rc.configure_plugins POST_INSTALL; fi\n/usr/local/etc/rc.syshook.d/start/91-wechatbridge --no-reconfigure >/dev/null 2>&1 || true"
+  post-install: "if [ -f /usr/local/etc/rc.d/configd ]; then /usr/local/etc/rc.d/configd restart; fi\nif [ -f /usr/local/opnsense/mvc/script/run_migrations.php ]; then /usr/local/opnsense/mvc/script/run_migrations.php OPNsense/WechatBridge; fi\nif [ -x /usr/local/sbin/configctl ]; then /usr/local/sbin/configctl template reload OPNsense/WechatBridge >/dev/null 2>&1 || true; /usr/local/sbin/configctl template reload OPNsense/Syslog >/dev/null 2>&1 || true; /usr/local/sbin/configctl syslog reload >/dev/null 2>&1 || true; fi\nif [ -f /usr/local/etc/rc.configure_plugins ]; then /usr/local/etc/rc.configure_plugins POST_INSTALL; fi\n/usr/local/etc/rc.syshook.d/start/92-wechatbridge >/dev/null 2>&1 || true"
   pre-deinstall: "[ -x /usr/local/etc/rc.d/wechatbridge ] && /usr/local/etc/rc.d/wechatbridge stop >/dev/null 2>&1 || true; rm -f /etc/rc.conf.d/wechatbridge"
   post-deinstall: "if [ -f /usr/local/etc/rc.configure_plugins ]; then /usr/local/etc/rc.configure_plugins POST_DEINSTALL; fi"
 }

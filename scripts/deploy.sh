@@ -33,7 +33,7 @@ chown root:wheel /usr/local/etc /usr/local/opnsense/mvc/app/controllers/OPNsense
 chmod 0755 \
     /usr/local/bin/wechatbridge-daemon.new \
     /usr/local/etc/rc.d/wechatbridge \
-    /usr/local/etc/rc.syshook.d/start/91-wechatbridge \
+    /usr/local/etc/rc.syshook.d/start/92-wechatbridge \
     /usr/local/opnsense/scripts/OPNsense/WechatBridge/* 2>/dev/null || true
 mv -f /usr/local/bin/wechatbridge-daemon.new /usr/local/bin/wechatbridge-daemon
 EOF
@@ -41,7 +41,7 @@ EOF
 echo "==> Running OPNsense plugin registration, migrations, template reload, and cache flush..."
 ssh $SSH_OPTS "$HOST" /bin/sh <<'EOF'
 if [ ! -d /usr/local/opnsense/mvc/app/controllers/OPNsense/WechatBridge ] \
-   && [ ! -f /usr/local/etc/rc.syshook.d/start/91-wechatbridge ]; then
+   && [ ! -f /usr/local/etc/rc.syshook.d/start/92-wechatbridge ]; then
     echo "==> Plugin integration not provisioned on this host; skipping configd/migrations/syshook"
     exit 0
 fi
@@ -57,8 +57,8 @@ fi
 if [ -f /usr/local/etc/rc.configure_plugins ]; then
     /usr/local/etc/rc.configure_plugins POST_INSTALL
 fi
-if [ -f /usr/local/etc/rc.syshook.d/start/91-wechatbridge ]; then
-    /usr/local/etc/rc.syshook.d/start/91-wechatbridge --no-reconfigure
+if [ -f /usr/local/etc/rc.syshook.d/start/92-wechatbridge ]; then
+    /usr/local/etc/rc.syshook.d/start/92-wechatbridge
 fi
 EOF
 

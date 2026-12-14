@@ -36,7 +36,7 @@ else
 fi
 
 chmod 0755 /usr/local/etc/rc.d/wechatbridge \
-           /usr/local/etc/rc.syshook.d/start/91-wechatbridge \
+           /usr/local/etc/rc.syshook.d/start/92-wechatbridge \
            /usr/local/opnsense/scripts/OPNsense/WechatBridge/*.php \
            /usr/local/opnsense/scripts/OPNsense/WechatBridge/*.sh 2>/dev/null || true
 
@@ -45,6 +45,6 @@ echo "==> Registering plugin with OPNsense (configd, migrations, templates, cach
 [ -f /usr/local/opnsense/mvc/script/run_migrations.php ] && /usr/local/opnsense/mvc/script/run_migrations.php OPNsense/WechatBridge
 [ -x /usr/local/sbin/configctl ] && /usr/local/sbin/configctl template reload OPNsense/WechatBridge >/dev/null 2>&1 || true
 [ -f /usr/local/etc/rc.configure_plugins ] && /usr/local/etc/rc.configure_plugins POST_INSTALL
-/usr/local/etc/rc.syshook.d/start/91-wechatbridge --no-reconfigure
+/usr/local/etc/rc.syshook.d/start/92-wechatbridge
 
 echo "==> Done! Open OPNsense GUI -> Services -> WeChat Bridge"

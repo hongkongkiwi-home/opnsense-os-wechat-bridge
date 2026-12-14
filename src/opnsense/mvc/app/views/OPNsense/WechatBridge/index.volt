@@ -343,7 +343,7 @@ $(document).ready(function () {
         <h4>{{ lang._('Send a message') }}</h4>
         <div class="input-group" style="max-width:520px;">
             <span class="input-group-addon">{{ lang._('To') }}</span>
-            <input id="wx-send-to" type="text" class="form-control" placeholder="{{ lang._('contact name or user ID') }}" />
+            <input id="wx-send-to" type="text" class="form-control" placeholder="{{ lang._('user ID or remark (no spaces)') }}" />
         </div>
         <div class="input-group" style="max-width:520px; margin-top:6px;">
             <span class="input-group-addon">{{ lang._('Text') }}</span>
@@ -354,7 +354,7 @@ $(document).ready(function () {
         </div>
         <div class="input-group" style="max-width:520px; margin-top:10px;">
             <span class="input-group-addon">{{ lang._('Flush buffered for') }}</span>
-            <input id="wx-pull-to" type="text" class="form-control" placeholder="{{ lang._('contact name or user ID') }}" />
+            <input id="wx-pull-to" type="text" class="form-control" placeholder="{{ lang._('user ID or remark (no spaces)') }}" />
             <span class="input-group-btn">
                 <button id="btn-wx-pull" class="btn btn-default" title="{{ lang._('Deliver messages buffered by the 10-message limit') }}">{{ lang._('Pull') }}</button>
             </span>
@@ -366,6 +366,9 @@ $(document).ready(function () {
                 <button id="btn-wx-notify" class="btn btn-default">{{ lang._('Notify') }}</button>
             </span>
         </div>
+        <p class="help-block" style="max-width:640px; margin-top:12px;">
+            {{ lang._('Recipients entered here travel through the configd action and must be 1-128 chars of [A-Za-z0-9_@.:-] (no spaces). Contact display names may contain spaces — address them by user ID (see Contacts). Message text is base64-encoded end to end and never touches the shell.') }}
+        </p>
         <p class="help-block" style="max-width:640px; margin-top:12px;">
             {{ lang._('Push alerts from cron or shell: System → Settings → Cron → add a job with command /usr/local/sbin/configctl and parameters wechatbridge notify "nightly health ping" (delivered to the Notify Target from Settings, default filehelper). Scripts can call the same configd action directly.') }}
         </p>
