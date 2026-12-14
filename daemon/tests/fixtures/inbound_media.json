@@ -1,0 +1,28 @@
+{
+  "seq": 103,
+  "message_id": 18446744073709551002,
+  "from_user_id": "peer-a",
+  "to_user_id": "bot-10001",
+  "message_type": 1,
+  "message_state": 2,
+  "create_time_ms": 1765700002000,
+  "update_time_ms": 1765700002000,
+  "delete_time_ms": 0,
+  "session_id": "s-1",
+  "group_id": "",
+  "item_list": [
+    {
+      "type": 2,
+      "image_item": {
+        "media": {
+          "encrypt_query_param": "dl-param-img",
+          "aes_key": "YTNmMmMxZDRlNWI2MDcxODI5M2E0YjVjNmQ3ZThmOTA=",
+          "encrypt_type": 1
+        },
+        "aeskey": "a3f2c1d4e5b60718293a4b5c6d7e8f90",
+        "mid_size": 20480
+      }
+    }
+  ],
+  "context_token": "ctx-peer-a"
+}

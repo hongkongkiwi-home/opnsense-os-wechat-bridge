@@ -1,0 +1,8 @@
+{
+  "ret": 0,
+  "status": "confirmed",
+  "bot_token": "bot-token-0001",
+  "ilink_bot_id": "bot-10001",
+  "ilink_user_id": "user-10001",
+  "baseurl": "https://ilinkai.weixin.qq.com"
+}

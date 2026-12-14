@@ -1,0 +1,7 @@
+{
+  "ret": 0,
+  "errmsg": "",
+  "upload_param": "enc-param-1",
+  "thumb_upload_param": "thumb-param-1",
+  "upload_full_url": "https://novac2c.cdn.weixin.qq.com/c2c/upload?encrypted_query_param=enc-param-1&filekey=0123456789abcdef0123456789abcdef"
+}

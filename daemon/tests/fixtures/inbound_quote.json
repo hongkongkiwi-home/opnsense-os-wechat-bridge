@@ -1,0 +1,28 @@
+{
+  "seq": 104,
+  "message_id": "18446744073709551003",
+  "from_user_id": "peer-a",
+  "to_user_id": "bot-10001",
+  "message_type": 1,
+  "message_state": 2,
+  "create_time_ms": 1765700003000,
+  "update_time_ms": 1765700003000,
+  "delete_time_ms": 0,
+  "session_id": "s-1",
+  "group_id": "",
+  "item_list": [
+    {
+      "type": 1,
+      "text_item": { "text": "reply text" },
+      "ref_msg": {
+        "title": "summary line",
+        "svr_id": "18446744073709550999",
+        "message_item": {
+          "type": 1,
+          "text_item": { "text": "original text" }
+        }
+      }
+    }
+  ],
+  "context_token": "ctx-peer-a"
+}

@@ -1,0 +1,44 @@
+{
+  "ret": 0,
+  "errmsg": "",
+  "get_updates_buf": "cursor-two",
+  "longpolling_timeout_ms": 35000,
+  "msgs": [
+    {
+      "seq": 101,
+      "message_id": 18446744073709551000,
+      "from_user_id": "peer-a",
+      "to_user_id": "bot-10001",
+      "client_id": "",
+      "create_time_ms": 1765700000000,
+      "update_time_ms": 1765700000000,
+      "delete_time_ms": 0,
+      "session_id": "s-1",
+      "group_id": "",
+      "message_type": 1,
+      "message_state": 2,
+      "item_list": [
+        { "type": 1, "text_item": { "text": "hello bot" } }
+      ],
+      "context_token": "ctx-peer-a"
+    },
+    {
+      "seq": 102,
+      "message_id": "18446744073709551001",
+      "from_user_id": "bot-10001",
+      "to_user_id": "peer-a",
+      "client_id": "wechatbridge-4b1f9d2e",
+      "create_time_ms": 1765700001000,
+      "update_time_ms": 1765700001000,
+      "delete_time_ms": 0,
+      "session_id": "s-1",
+      "group_id": "",
+      "message_type": 2,
+      "message_state": 2,
+      "item_list": [
+        { "type": 1, "text_item": { "text": "hello bot" } }
+      ],
+      "context_token": "ctx-peer-a"
+    }
+  ]
+}

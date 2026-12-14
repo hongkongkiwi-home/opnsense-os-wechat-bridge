@@ -4,6 +4,10 @@
 //! startup line. HTTP API, poller and stores arrive in later phases.
 
 mod config;
+/// Wired into the engine/api from Phase 2 onward; the compiler cannot see
+/// those consumers yet.
+#[allow(dead_code)]
+mod ilink;
 /// Wired into the iLink client from Phase 1 onward; the compiler cannot see
 /// those consumers yet.
 #[allow(dead_code)]
