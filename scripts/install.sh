@@ -1,10 +1,10 @@
 #!/bin/sh
 # 1-line self-contained installer for OPNsense WeChat Bridge (run directly on OPNsense as root).
 # Usage:
-#   fetch -o - https://raw.githubusercontent.com/hongkongkiwi/opnsense-os-wechat-bridge/main/scripts/install.sh | sh
+#   fetch -o - https://raw.githubusercontent.com/hongkongkiwi-home/opnsense-os-wechat-bridge/main/scripts/install.sh | sh
 set -eu
 
-REPO="${WECHATBRIDGE_REPO:-hongkongkiwi/opnsense-os-wechat-bridge}"
+REPO="${WECHATBRIDGE_REPO:-hongkongkiwi-home/opnsense-os-wechat-bridge}"
 BRANCH="${WECHATBRIDGE_BRANCH:-main}"
 WORKDIR="$(mktemp -d /tmp/wechatbridge_install.XXXXXX)"
 trap 'rm -rf "$WORKDIR"' EXIT

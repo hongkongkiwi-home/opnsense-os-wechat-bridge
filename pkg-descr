@@ -8,4 +8,4 @@ session without per-app QR logins. Includes service controls, live status,
 dashboard widget, syslog integration, webhook signing, and optional CIDR
 allow-listing.
 
-WWW: https://github.com/hongkongkiwi/opnsense-os-wechat-bridge
+WWW: https://github.com/hongkongkiwi-home/opnsense-os-wechat-bridge

@@ -42,7 +42,7 @@ origin: "net/os-wechat-bridge"
 categories: ["net"]
 licenses: ["BSD2CLAUSE"]
 comment: "Always-on WeChat (iLink) bridge with a REST and SSE API"
-www: "https://github.com/hongkongkiwi/opnsense-os-wechat-bridge"
+www: "https://github.com/hongkongkiwi-home/opnsense-os-wechat-bridge"
 maintainer: "andy@starship.nexus"
 prefix: "/"
 abi: "${ABI}"
