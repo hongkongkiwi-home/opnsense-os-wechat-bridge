@@ -19,8 +19,17 @@ use crate::net::client::{HyperTls, Transport};
 /// Default OPNsense config location (configd contract).
 pub const CONFIG_XML: &str = "/conf/config.xml";
 
-/// HTTP timeout for ctl round trips.
+/// HTTP timeout for regular ctl round trips.
 const CTL_TIMEOUT: Duration = Duration::from_secs(20);
+/// HTTP timeout for QR long-poll subcommands (exceeds iLink's 35s poll).
+const QR_CTL_TIMEOUT: Duration = Duration::from_secs(45);
+
+fn ctl_timeout(sub: &str) -> Duration {
+    match sub {
+        "qr-status" | "qr-verify" => QR_CTL_TIMEOUT,
+        _ => CTL_TIMEOUT,
+    }
+}
 
 /// Entry point used by main: returns the process exit code. Any failure
 /// still prints exactly one JSON line (`{"ok":false,"error":…}`).
@@ -182,7 +191,7 @@ pub async fn ctl(
                 ("accept".to_string(), "application/json".to_string()),
             ],
             body.map(|v| bytes::Bytes::from(v.to_string())),
-            CTL_TIMEOUT,
+            ctl_timeout(sub.as_str()),
             None,
         )
         .await
@@ -680,4 +689,11 @@ mod tests {
 
     /// The shared test token (duplicated to avoid a pub export).
     const TEST_TOKEN_VALUE: &str = "test-token-0123456789abcdef";
+
+    #[test]
+    fn qr_poll_subcommands_use_long_poll_timeout() {
+        assert_eq!(ctl_timeout("qr-status"), Duration::from_secs(45));
+        assert_eq!(ctl_timeout("qr-verify"), Duration::from_secs(45));
+        assert_eq!(ctl_timeout("status"), CTL_TIMEOUT);
+    }
 }

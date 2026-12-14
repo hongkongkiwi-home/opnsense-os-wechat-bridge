@@ -16,7 +16,16 @@ class ServiceController extends ApiControllerBase
         $backend = new Backend();
         $raw = trim((string)$backend->configdpRun('wechatbridge ' . $action, $params));
         $decoded = json_decode($raw, true);
-        return is_array($decoded) ? $decoded : ['ok' => false, 'raw' => $raw];
+        if (!is_array($decoded)) {
+            return ['ok' => false, 'raw' => $raw];
+        }
+        // OPNsense Response::send() HTML-escapes browser JSON responses
+        // (`htmlspecialchars(..., ENT_NOQUOTES)`), which breaks `<svg>` tags;
+        // surface base64 alongside raw SVG so browsers decode cleanly.
+        if (isset($decoded['qrcode_svg']) && is_string($decoded['qrcode_svg']) && $decoded['qrcode_svg'] !== '') {
+            $decoded['qrcode_svg_b64'] = base64_encode($decoded['qrcode_svg']);
+        }
+        return $decoded;
     }
 
     /**
