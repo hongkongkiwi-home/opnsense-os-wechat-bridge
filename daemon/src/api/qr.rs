@@ -18,7 +18,7 @@ use serde_json::{json, Value};
 
 use crate::engine::Engine;
 use crate::ilink::login::{Credentials, QrEvent, QrLogin};
-use crate::store::session::{delete_session, save_session, Session};
+use crate::store::session::{account_dir, delete_session_for, save_session_for, Session};
 use crate::store::unix_now;
 
 use super::{err_resp, lock_or_recover, SharedState};
@@ -284,22 +284,24 @@ async fn finalize_login(state: &SharedState, creds: &Credentials) -> Result<(), 
         last_poll_at: None,
         spam_ticket: None,
     };
-    save_session(&state.cfg.data_dir, &session).map_err(|e| {
+    save_session_for(&state.cfg.data_dir, &session).map_err(|e| {
         format!("cannot persist session: {e}")
     })?;
+    // §Phase 7: every store for this account roots at its own directory.
+    let dir = account_dir(&state.cfg.data_dir, &session.account_id);
     let engine = Engine::new(
-        &state.cfg.data_dir,
+        &dir,
         &session,
         state.cfg.engine_options(),
         state.transport.clone(),
         state.webhook.clone(),
     )
     .map_err(|e| format!("cannot open stores: {e}"))?;
-    // Install BEFORE notify_login: install_engine subscribes the SSE pump
+    // Install BEFORE notify_login: install_account subscribes the SSE pump
     // to the engine bus, so the login event reaches connected
     // /api/v1/events clients (notify-then-install dropped it — review
     // finding).
-    state.install_engine(engine.clone());
+    state.install_account(engine.clone());
     engine.notify_login();
     Ok(())
 }
@@ -308,10 +310,14 @@ pub async fn logout(State(state): State<SharedState>) -> Response {
     logout_core(&state).await
 }
 
-/// Logout core (shared with the MCP `logout` tool).
+/// Logout core (shared with the MCP `logout` tool). Logs out the DEFAULT
+/// account (§Phase 7 task 7.2 adds per-account logout).
 pub(crate) async fn logout_core(state: &SharedState) -> Response {
+    let Some(account_id) = state.default_account() else {
+        return err_resp(StatusCode::NOT_FOUND, "no account installed");
+    };
     state.remove_engine(true);
-    if let Err(e) = delete_session(&state.cfg.data_dir) {
+    if let Err(e) = delete_session_for(&state.cfg.data_dir, &account_id) {
         return err_resp(StatusCode::INTERNAL_SERVER_ERROR, format!("logout failed: {e}"));
     }
     Json(json!({
@@ -484,14 +490,14 @@ mod tests {
         assert!(b["last_poll_at"].is_null() || b["last_poll_at"].is_u64());
         assert!(b["last_error"].is_null());
 
-        // session.json persisted under the data dir
-        assert!(dir.join("session.json").exists());
+        // session.json persisted under the account's namespaced dir
+        assert!(dir.join("accounts/user-9/session.json").exists());
 
         // logout: stops the poller and clears the session
         let r = client.post_empty("/api/v1/logout", Some(TEST_TOKEN)).await;
         assert_eq!(r.status, 200);
         assert_eq!(r.json()["logged_in"], false);
-        assert!(!dir.join("session.json").exists());
+        assert!(!dir.join("accounts/user-9/session.json").exists());
         let (_status, b) = bearer_get(&client, "/api/v1/status").await;
         assert_eq!(b["logged_in"], false);
         assert_eq!(b["poll_running"], false);

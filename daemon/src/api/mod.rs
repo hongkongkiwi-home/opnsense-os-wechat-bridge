@@ -37,8 +37,16 @@ use crate::webhook::WebhookDispatcher;
 #[doc(hidden)]
 pub mod testutil;
 
-/// Aggregated daemon state shared by every handler. `engine`/`poll_ctl` are
-/// swapped on QR re-login / logout; everything else is fixed at startup.
+/// One installed account: its engine plus that poll loop's shutdown watch
+/// (§Phase 7 — one engine per WeChat identity, keyed by account id).
+pub struct AccountSlot {
+    pub engine: Arc<Engine>,
+    /// `true` = stop the account's poll loop. Fresh per install.
+    pub poll_ctl: watch::Sender<bool>,
+}
+
+/// Aggregated daemon state shared by every handler. The account map is
+/// swapped per QR (re-)login / logout; everything else is fixed at startup.
 pub struct AppState {
     pub cfg: Config,
     /// Resolved API token (`WECHAT_TOKEN` or `<data_dir>/api-token`).
@@ -51,11 +59,12 @@ pub struct AppState {
     pub transport: Arc<dyn Transport>,
     /// Shared signed webhook dispatcher handle (one worker, cloned handles).
     pub webhook: WebhookDispatcher,
-    /// Current engine, when a session is installed.
-    engine: Mutex<Option<Arc<Engine>>>,
-    /// Watch sender stopping the current poll loop (`true` = stop). A fresh
-    /// channel is minted per installed engine.
-    poll_ctl: Mutex<Option<watch::Sender<bool>>>,
+    /// Installed accounts keyed by account id (§Phase 7). Single-account
+    /// setups see exactly one entry; `engine()` resolves the default.
+    accounts: Mutex<HashMap<String, AccountSlot>>,
+    /// The implicit engine for requests that name no account: first
+    /// installed, survives until removed (then first remaining, if any).
+    default_account: Mutex<Option<String>>,
     /// In-flight QR logins keyed by login_id (§Task 3.2).
     pub qr: Mutex<HashMap<String, qr::QrEntry>>,
     /// MCP server state (Phase 3b), set by main when `WECHAT_MCP_ENABLED=1`.
@@ -95,8 +104,8 @@ impl AppState {
             started_at: Instant::now(),
             transport,
             webhook,
-            engine: Mutex::new(None),
-            poll_ctl: Mutex::new(None),
+            accounts: Mutex::new(HashMap::new()),
+            default_account: Mutex::new(None),
             qr: qr::qr_map(),
             mcp: std::sync::OnceLock::new(),
             sse: sse::Hub::new(),
@@ -106,22 +115,71 @@ impl AppState {
         }
     }
 
-    /// Clone the current engine handle (None until a session is installed).
+    /// Clone the DEFAULT account's engine handle (None until a session is
+    /// installed). Requests that name an account use [`Self::engine_for`].
     #[allow(dead_code)] // task 3.2 status/qr handlers
     pub fn engine(&self) -> Option<Arc<Engine>> {
-        lock_or_recover(&self.engine).clone()
+        self.engine_for(None).ok()
     }
 
-    /// Install an engine: stops any previous poller, persists the slot, and
-    /// spawns the poll loop + SSE pump on a fresh shutdown channel. Used by
-    /// main at startup and by the QR login flow.
-    pub fn install_engine(self: &Arc<Self>, engine: Arc<Engine>) {
-        self.remove_engine(false);
+    /// Resolve the engine for a request: explicit account id, else the
+    /// default account. `Err` carries a handler-ready message (unknown
+    /// account / no session installed).
+    pub fn engine_for(&self, account_id: Option<&str>) -> Result<Arc<Engine>, String> {
+        let accounts = lock_or_recover(&self.accounts);
+        let key = match account_id {
+            Some(id) => id.to_owned(),
+            None => lock_or_recover(&self.default_account)
+                .clone()
+                .ok_or_else(|| "no account installed; complete a QR login first".to_owned())?,
+        };
+        accounts
+            .get(&key)
+            .map(|slot| slot.engine.clone())
+            .ok_or_else(|| format!("unknown account '{key}'"))
+    }
+
+    /// The default account id, when any account is installed.
+    pub fn default_account(&self) -> Option<String> {
+        lock_or_recover(&self.default_account).clone()
+    }
+
+    /// Snapshot of installed accounts for §status (id, engine handle pairs,
+    /// default flag). Sorted by id for stable output.
+    pub fn accounts_snapshot(&self) -> Vec<(String, Arc<Engine>, bool)> {
+        let default = self.default_account();
+        let mut out: Vec<(String, Arc<Engine>, bool)> = lock_or_recover(&self.accounts)
+            .iter()
+            .map(|(id, slot)| (id.clone(), slot.engine.clone(), Some(id) == default.as_ref()))
+            .collect();
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
+    }
+
+    /// Install an account's engine: stops the SAME account's previous
+    /// poller (QR re-login), persists the slot, sets the default when this
+    /// is the first account, and spawns the poll loop + SSE pump on a fresh
+    /// shutdown channel. Used by main at startup and by the QR login flow.
+    pub fn install_account(self: &Arc<Self>, engine: Arc<Engine>) {
+        let account_id = engine.account_id.clone();
+        if let Some(old) = lock_or_recover(&self.accounts)
+            .get(&account_id)
+            .map(|s| s.poll_ctl.clone())
+        {
+            let _ = old.send(true);
+        }
         let (tx, rx) = watch::channel(false);
         let pump_rx = rx.clone();
-        *lock_or_recover(&self.engine) = Some(engine.clone());
-        *lock_or_recover(&self.poll_ctl) = Some(tx);
-        self.sse.set_journal(engine.journal.clone());
+        lock_or_recover(&self.accounts).insert(
+            account_id.clone(),
+            AccountSlot { engine: engine.clone(), poll_ctl: tx },
+        );
+        let mut default = lock_or_recover(&self.default_account);
+        if default.is_none() {
+            *default = Some(account_id.clone());
+        }
+        drop(default);
+        self.sse.set_journal(&account_id, engine.journal.clone());
         tokio::spawn(engine.clone().run(rx));
         // Subscribe to the bus BEFORE spawning the pump: the receiver
         // buffers until the pump task first polls, so a `login` emitted by
@@ -131,36 +189,81 @@ impl AppState {
         tokio::spawn(sse::pump(engine, self.sse.clone(), bus_rx, pump_rx));
     }
 
-    /// Stop the current poller. `notify` fans the logout event out through
-    /// the (still installed) engine first.
-    pub fn remove_engine(&self, notify: bool) {
-        if let Some(engine) = lock_or_recover(&self.engine).clone()
-            && notify
-        {
-            engine.notify_logout();
+    /// Stop one account's poller and drop its slot. `notify` fans the
+    /// logout event out through the (still installed) engine first.
+    pub fn remove_account(&self, account_id: &str, notify: bool) {
+        let slot = lock_or_recover(&self.accounts).get(account_id).map(|s| s.engine.clone());
+        if let Some(engine) = slot {
+            if notify {
+                engine.notify_logout();
+            }
+            if let Some(old) = lock_or_recover(&self.accounts)
+                .get(account_id)
+                .map(|s| s.poll_ctl.clone())
+            {
+                let _ = old.send(true);
+            }
+            lock_or_recover(&self.accounts).remove(account_id);
+            self.sse.drop_journal(account_id);
+            let mut default = lock_or_recover(&self.default_account);
+            if default.as_deref() == Some(account_id) {
+                // Fall over to another installed account, if any.
+                *default = lock_or_recover(&self.accounts).keys().next().cloned();
+            }
         }
-        if let Some(tx) = lock_or_recover(&self.poll_ctl).take() {
-            let _ = tx.send(true);
-        }
-        *lock_or_recover(&self.engine) = None;
     }
 
-    /// True while a poll loop is running (watch sender present and not fired).
+    /// Stop EVERY installed account (daemon shutdown).
+    pub fn stop_all(&self) {
+        for (id, _, _) in self.accounts_snapshot() {
+            self.remove_account(&id, false);
+        }
+    }
+
+    /// Stop the DEFAULT account's poller and drop its slot. Kept for the
+    /// logout route's current semantics (§Phase 7 task 7.2 scopes it).
+    pub fn remove_engine(&self, notify: bool) {
+        if let Some(id) = self.default_account() {
+            self.remove_account(&id, notify);
+        }
+    }
+
+    /// True while the DEFAULT account's poll loop is running (watch sender
+    /// present and not fired).
     #[allow(dead_code)] // task 3.2 status handler
     pub fn poll_running(&self) -> bool {
-        lock_or_recover(&self.poll_ctl)
-            .as_ref()
-            .map(|tx| !*tx.borrow())
+        self.poll_running_for(self.default_account().as_deref())
+    }
+
+    /// True while the given account's poll loop is running.
+    pub fn poll_running_for(&self, account_id: Option<&str>) -> bool {
+        let accounts = lock_or_recover(&self.accounts);
+        let key = match account_id {
+            Some(id) => Some(id.to_owned()),
+            None => lock_or_recover(&self.default_account).clone(),
+        };
+        key.and_then(|k| accounts.get(&k))
+            .map(|slot| !*slot.poll_ctl.borrow())
             .unwrap_or(false)
     }
 
-    /// A receiver on the current poller's shutdown watch: fires (`true`) on
-    /// stop, closes when the engine is removed/swapped. The facade long poll
-    /// selects against it so a hold never outlives the session (§Task 6.2).
+    /// A receiver on the DEFAULT account's poller shutdown watch: fires
+    /// (`true`) on stop, closes when the engine is removed/swapped. The
+    /// facade long poll selects against it so a hold never outlives the
+    /// session (§Task 6.2).
     pub fn poll_ctl_subscribe(&self) -> Option<watch::Receiver<bool>> {
-        lock_or_recover(&self.poll_ctl)
-            .as_ref()
-            .map(watch::Sender::subscribe)
+        self.poll_ctl_subscribe_for(None)
+    }
+
+    /// A receiver on one account's poller shutdown watch (None = default).
+    pub fn poll_ctl_subscribe_for(&self, account_id: Option<&str>) -> Option<watch::Receiver<bool>> {
+        let accounts = lock_or_recover(&self.accounts);
+        let key = match account_id {
+            Some(id) => Some(id.to_owned()),
+            None => lock_or_recover(&self.default_account).clone(),
+        };
+        key.and_then(|k| accounts.get(&k))
+            .map(|slot| slot.poll_ctl.subscribe())
     }
 }
 
@@ -389,6 +492,82 @@ mod tests {
         // Same request from a non-allowed source address is impossible on
         // loopback — the CIDR gate sits in front of /media (covered by
         // cidr_deny on /healthz, same layer).
+    }
+
+    // ── §Phase 7: account slots ─────────────────────────────────────────
+
+    #[tokio::test]
+    async fn install_account_sets_default_then_keeps_it_for_new_accounts() {
+        let (state, dir, _fake) = test_state("");
+        let e1 = testutil::build_engine(&state, "acct-1");
+        state.install_account(e1);
+        assert_eq!(state.default_account().as_deref(), Some("acct-1"));
+        let e2 = testutil::build_engine(&state, "acct-2");
+        state.install_account(e2);
+        // Default stays the FIRST installed account.
+        assert_eq!(state.default_account().as_deref(), Some("acct-1"));
+        assert_eq!(state.engine_for(None).unwrap().account_id, "acct-1");
+        assert_eq!(state.engine_for(Some("acct-2")).unwrap().account_id, "acct-2");
+        assert_eq!(
+            state.engine_for(Some("nope")).err().unwrap(),
+            "unknown account 'nope'",
+            "unknown account is a clean error, never another account's engine"
+        );
+        let snap = state.accounts_snapshot();
+        assert_eq!(snap.len(), 2);
+        assert_eq!(snap[0].0, "acct-1", "sorted by id");
+        assert!(snap[0].2, "default flagged");
+        assert!(!snap[1].2);
+        state.stop_all();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn reinstall_same_account_stops_old_poller_only() {
+        let (state, dir, _fake) = test_state("");
+        let e1 = testutil::build_engine(&state, "acct-1");
+        let e2 = testutil::build_engine(&state, "acct-2");
+        state.install_account(e1);
+        state.install_account(e2);
+        let old_ctl = state.poll_ctl_subscribe_for(Some("acct-1")).unwrap();
+        let untouched_ctl = state.poll_ctl_subscribe_for(Some("acct-2")).unwrap();
+        // Re-login for acct-1: fresh engine, same account key.
+        let e1b = testutil::build_engine(&state, "acct-1");
+        state.install_account(e1b);
+        assert!(
+            *old_ctl.borrow(),
+            "the replaced account's poll watch fired"
+        );
+        assert!(
+            !*untouched_ctl.borrow(),
+            "other accounts' pollers keep running"
+        );
+        assert_eq!(state.default_account().as_deref(), Some("acct-1"));
+        assert_eq!(state.accounts_snapshot().len(), 2, "slot replaced, not duplicated");
+        state.stop_all();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn remove_account_moves_default_and_last_removal_clears_it() {
+        let (state, dir, _fake) = test_state("");
+        let e1 = testutil::build_engine(&state, "acct-1");
+        let e2 = testutil::build_engine(&state, "acct-2");
+        state.install_account(e1);
+        state.install_account(e2);
+        state.remove_account("acct-1", false);
+        assert_eq!(
+            state.default_account().as_deref(),
+            Some("acct-2"),
+            "default falls over to a remaining account"
+        );
+        assert_eq!(state.engine_for(None).unwrap().account_id, "acct-2");
+        assert!(state.engine_for(Some("acct-1")).is_err());
+        state.remove_account("acct-2", false);
+        assert!(state.default_account().is_none());
+        assert!(state.engine().is_none(), "no accounts → engine() is None");
+        state.stop_all();
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
 

@@ -4,8 +4,15 @@
 //! broadcast to connected `/api/v1/events` streams. `Last-Event-ID`
 //! therefore only ever holds journal seqs; replay merges the ring with the
 //! journal (dedupe by id).
+//!
+//! §Phase 7 multi-account: every event is tagged with its engine's
+//! `account_id` and each account's journal replays separately — the id
+//! space is per-account (two accounts each have a seq 1). `Last-Event-ID`
+//! and the default replay refer to the DEFAULT account; live streams carry
+//! every account's events (distinguish by the `account_id` payload field).
+//! The `/api/v1/events` account parameter (task 7.2) narrows both.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use tokio::sync::{broadcast, watch};
@@ -24,6 +31,9 @@ const REPLAY_LIMIT: usize = 10_000;
 /// One formatted SSE event awaiting a stream.
 #[derive(Debug, Clone)]
 pub struct StoredEvent {
+    /// Owning engine's account id (§Phase 7: per-account journals, so also
+    /// per-account id spaces).
+    pub account_id: String,
     /// `journal seq` for `message.received` (the only event with an `id:`
     /// line, monotonic/dense); `None` for live-only events — they never
     /// enter the `Last-Event-ID` id space.
@@ -34,8 +44,12 @@ pub struct StoredEvent {
 
 struct HubInner {
     ring: VecDeque<StoredEvent>,
-    /// Current journal handle (swapped on engine re-install) for replay.
-    journal: Option<Arc<Journal>>,
+    /// Per-account journal handles for replay (swapped/added on engine
+    /// install; logout drops the account's entry).
+    journals: HashMap<String, Arc<Journal>>,
+    /// First installed account — the implicit replay scope when a request
+    /// names no account.
+    default_journal: Option<String>,
 }
 
 /// Cloned per subscriber/pump; the inner state is shared.
@@ -51,7 +65,8 @@ impl Hub {
         Self {
             inner: Arc::new(Mutex::new(HubInner {
                 ring: VecDeque::new(),
-                journal: None,
+                journals: HashMap::new(),
+                default_journal: None,
             })),
             tx,
         }
@@ -68,15 +83,33 @@ impl Hub {
     fn inner(&self) -> std::sync::MutexGuard<'_, HubInner> {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
-    /// Point replay at the installed engine's journal.
-    pub(crate) fn set_journal(&self, journal: Arc<Journal>) {
-        self.inner().journal = Some(journal);
+    /// Point replay at the installed engine's journal. The first account
+    /// installed becomes the default replay scope.
+    pub(crate) fn set_journal(&self, account_id: &str, journal: Arc<Journal>) {
+        let mut inner = self.inner();
+        if inner.default_journal.is_none() {
+            inner.default_journal = Some(account_id.to_owned());
+        }
+        inner.journals.insert(account_id.to_owned(), journal);
+    }
+
+    /// Drop an account's journal (logout/account removal); the default
+    /// pointer moves to another installed account when it was the default.
+    pub(crate) fn drop_journal(&self, account_id: &str) {
+        let mut inner = self.inner();
+        inner.journals.remove(account_id);
+        if inner.default_journal.as_deref() == Some(account_id) {
+            inner.default_journal = inner
+                .journals
+                .keys()
+                .next()
+                .cloned();
+        }
     }
 
     /// Store + broadcast. `id = Some(seq)` pins the journal seq (replayable
     /// `message.received`); `None` marks a live-only event without an id.
-    fn publish(&self, id: Option<u64>, name: &'static str, data: serde_json::Value) {
-        let ev = StoredEvent { id, name, data };
+    fn publish(&self, ev: StoredEvent) {
         {
             let mut inner = self.inner();
             if inner.ring.len() >= REPLAY_RING_CAP {
@@ -93,37 +126,56 @@ impl Hub {
         self.tx.subscribe()
     }
 
-    /// Ring + journal entries with `id > after`, deduped by id, in id
-    /// order. The ring wins on collision (it is the fresher, in-memory
-    /// snapshot). Live-only events (no id) are never replayed; when the
-    /// journal read hits [`REPLAY_LIMIT`] a synthetic live-only
-    /// `replay.truncated` marker is appended so consumers know to page via
-    /// `/api/v1/messages` instead.
+    /// Ring + journal entries with `id > after` for the requested account
+    /// (None = the default account), deduped by id, in id order. The ring
+    /// wins on collision (it is the fresher, in-memory snapshot). Live-only
+    /// events (no id) are never replayed; when the journal read hits
+    /// [`REPLAY_LIMIT`] a synthetic live-only `replay.truncated` marker is
+    /// appended so consumers know to page via `/api/v1/messages` instead.
+    /// Unknown account → empty replay (no panic, no cross-account leak).
     #[allow(dead_code)] // task 3.4 events endpoint
-    pub fn replay(&self, after: u64) -> Vec<StoredEvent> {
+    pub fn replay(&self, after: u64, account_id: Option<&str>) -> Vec<StoredEvent> {
         let mut merged: BTreeMap<u64, StoredEvent> = BTreeMap::new();
         let mut capped_at = None;
-        let inner = self.inner();
-        if let Some(journal) = &inner.journal {
-            let entries = journal.read_range(after + 1, REPLAY_LIMIT).unwrap_or_default();
-            if entries.len() == REPLAY_LIMIT {
-                capped_at = entries.last().map(|e| e.seq);
-            }
-            for entry in entries {
-                if let Some(ev) = journal_to_event(&entry) {
-                    merged.insert(entry.seq, ev);
+        let scope;
+        {
+            let inner = self.inner();
+            scope = account_id
+                .map(str::to_owned)
+                .or_else(|| inner.default_journal.clone());
+            let journal = scope.as_deref().and_then(|a| inner.journals.get(a));
+            if let Some(journal) = journal {
+                let entries = journal.read_range(after + 1, REPLAY_LIMIT).unwrap_or_default();
+                if entries.len() == REPLAY_LIMIT {
+                    capped_at = entries.last().map(|e| e.seq);
+                }
+                for entry in entries {
+                    if let Some(ev) =
+                        journal_to_event(&entry, &scope.clone().unwrap_or_default())
+                    {
+                        merged.insert(entry.seq, ev);
+                    }
                 }
             }
         }
-        for ev in inner.ring.iter().filter(|e| e.id.is_some_and(|id| id > after)) {
+        for ev in {
+            let inner = self.inner();
+            inner
+                .ring
+                .iter()
+                .filter(|e| e.id.is_some_and(|id| id > after) && e.account_id == scope.as_deref().unwrap_or(""))
+                .cloned()
+                .collect::<Vec<_>>()
+        } {
             if let Some(id) = ev.id {
-                merged.insert(id, ev.clone());
+                merged.insert(id, ev);
             }
         }
         let mut out: Vec<StoredEvent> = merged.into_values().collect();
         if let Some(last_seq) = capped_at {
             log::warn!("sse replay truncated at {REPLAY_LIMIT} journal entries after seq {after}");
             out.push(StoredEvent {
+                account_id: scope.unwrap_or_default(),
                 id: None,
                 name: "replay.truncated",
                 data: serde_json::json!({
@@ -140,9 +192,10 @@ impl Hub {
 /// Journal entry → the `message.received` replay shape (same fields as the
 /// live bus event).
 #[allow(dead_code)] // task 3.4 events endpoint
-fn journal_to_event(entry: &JournalEntry) -> Option<StoredEvent> {
+fn journal_to_event(entry: &JournalEntry, account_id: &str) -> Option<StoredEvent> {
     let p = &entry.parsed;
     Some(StoredEvent {
+        account_id: account_id.to_owned(),
         id: Some(entry.seq),
         name: "message.received",
         data: serde_json::json!({
@@ -152,6 +205,7 @@ fn journal_to_event(entry: &JournalEntry) -> Option<StoredEvent> {
             "from_name": p.from_name,
             "msg_type": p.msg_type,
             "text": p.text,
+            "account_id": account_id,
         }),
     })
 }
@@ -161,7 +215,14 @@ fn journal_to_event(entry: &JournalEntry) -> Option<StoredEvent> {
 /// carries the journal seq as its id; every other event is live-only
 /// (id: None — no `id:` line, never replayed).
 fn bus_to_event(ev: &Event, account_id: &str) -> Option<StoredEvent> {
-    let idless = |name: &'static str, data: serde_json::Value| Some(StoredEvent { id: None, name, data });
+    let idless = |name: &'static str, data: serde_json::Value| {
+        Some(StoredEvent {
+            account_id: account_id.to_owned(),
+            id: None,
+            name,
+            data,
+        })
+    };
     match ev {
         Event::MessageReceived {
             seq,
@@ -170,6 +231,7 @@ fn bus_to_event(ev: &Event, account_id: &str) -> Option<StoredEvent> {
             text,
             msg_type,
         } => Some(StoredEvent {
+            account_id: account_id.to_owned(),
             id: Some(*seq),
             name: "message.received",
             data: serde_json::json!({
@@ -178,6 +240,7 @@ fn bus_to_event(ev: &Event, account_id: &str) -> Option<StoredEvent> {
                 "from_name": from_name,
                 "msg_type": msg_type,
                 "text": text,
+                "account_id": account_id,
             }),
         }),
         Event::MessageSent { to, message_id } => idless(
@@ -245,7 +308,7 @@ pub(crate) async fn pump(
             },
         };
         if let Some(stored) = bus_to_event(&ev, &engine.account_id) {
-            hub.publish(stored.id, stored.name, stored.data);
+            hub.publish(stored);
         }
     }
 }
@@ -279,9 +342,24 @@ mod tests {
     #[test]
     fn journal_events_carry_seq_others_are_idless() {
         let hub = Hub::new();
-        hub.publish(None, "login", serde_json::json!({"a": 1}));
-        hub.publish(Some(7), "message.received", serde_json::json!({"seq": 7}));
-        hub.publish(None, "logout", serde_json::json!({}));
+        hub.publish(StoredEvent {
+            account_id: "a".into(),
+            id: None,
+            name: "login",
+            data: serde_json::json!({"a": 1}),
+        });
+        hub.publish(StoredEvent {
+            account_id: "a".into(),
+            id: Some(7),
+            name: "message.received",
+            data: serde_json::json!({"seq": 7}),
+        });
+        hub.publish(StoredEvent {
+            account_id: "a".into(),
+            id: None,
+            name: "logout",
+            data: serde_json::json!({}),
+        });
         let ids: Vec<Option<u64>> = hub.inner().ring.iter().map(|e| e.id).collect();
         assert_eq!(ids, vec![None, Some(7), None], "id space = journal seqs only");
     }
@@ -290,19 +368,70 @@ mod tests {
     fn replay_merges_ring_and_journal_dedup_by_id() {
         let (dir, journal) = journal_with_entries("merge", 2);
         let hub = Hub::new();
-        hub.set_journal(journal);
+        hub.set_journal("a", journal);
         // A ring duplicate of journal seq 1 plus a live-only login.
-        hub.publish(Some(1), "message.received", serde_json::json!({"seq": 1}));
-        hub.publish(None, "login", serde_json::json!({"n": 1}));
-        let replayed = hub.replay(0);
+        hub.publish(StoredEvent {
+            account_id: "a".into(),
+            id: Some(1),
+            name: "message.received",
+            data: serde_json::json!({"seq": 1, "account_id": "a"}),
+        });
+        hub.publish(StoredEvent {
+            account_id: "a".into(),
+            id: None,
+            name: "login",
+            data: serde_json::json!({"n": 1}),
+        });
+        let replayed = hub.replay(0, None);
         assert_eq!(replayed.len(), 2, "ring dupe deduped, idless login not replayed");
         assert_eq!(replayed[0].id, Some(1));
         assert_eq!(replayed[1].id, Some(2));
+        assert_eq!(replayed[0].data["account_id"], "a", "payload carries the account");
         // after=1 → only seq 2 replays.
-        let after = hub.replay(1);
+        let after = hub.replay(1, None);
         assert_eq!(after.len(), 1);
         assert_eq!(after[0].id, Some(2));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn replay_is_scoped_per_account() {
+        // Two accounts, each with its own journal seq space starting at 1.
+        let (dir_a, journal_a) = journal_with_entries("acct-a", 2);
+        let (dir_b, journal_b) = journal_with_entries("acct-b", 3);
+        let hub = Hub::new();
+        hub.set_journal("acct-a", journal_a);
+        hub.set_journal("acct-b", journal_b);
+        hub.publish(StoredEvent {
+            account_id: "acct-b".into(),
+            id: Some(3),
+            name: "message.received",
+            data: serde_json::json!({"seq": 3}),
+        });
+        // Default (first installed) = acct-a: seqs 1-2 only.
+        let default_replay = hub.replay(0, None);
+        assert_eq!(
+            default_replay.iter().map(|e| e.id).collect::<Vec<_>>(),
+            vec![Some(1), Some(2)],
+            "default replay = first installed account"
+        );
+        assert!(default_replay.iter().all(|e| e.account_id == "acct-a"));
+        // Explicit account b: its own seq space, ring entry merged, no a bleed.
+        let b_replay = hub.replay(0, Some("acct-b"));
+        assert_eq!(
+            b_replay.iter().map(|e| e.id).collect::<Vec<_>>(),
+            vec![Some(1), Some(2), Some(3)],
+            "b journal + b ring entry, deduped"
+        );
+        assert!(b_replay.iter().all(|e| e.account_id == "acct-b"));
+        // Unknown account: empty (no cross-account leak, no panic).
+        assert!(hub.replay(0, Some("nope")).is_empty());
+        // Dropping the default moves the pointer to the other account.
+        hub.drop_journal("acct-a");
+        let now_default = hub.replay(0, None);
+        assert!(now_default.iter().all(|e| e.account_id == "acct-b"));
+        let _ = std::fs::remove_dir_all(dir_a);
+        let _ = std::fs::remove_dir_all(dir_b);
     }
 
     #[test]
@@ -311,8 +440,8 @@ mod tests {
         // 500-cap ring limit truncated silently).
         let (dir, journal) = journal_with_entries("cap", 600);
         let hub = Hub::new();
-        hub.set_journal(journal);
-        let replayed = hub.replay(0);
+        hub.set_journal("a", journal);
+        let replayed = hub.replay(0, None);
         assert_eq!(replayed.len(), 600, "no cap truncation at 600 entries");
         let ids: Vec<u64> = replayed.iter().filter_map(|e| e.id).collect();
         assert_eq!(ids.len(), 600);
@@ -324,8 +453,8 @@ mod tests {
     fn replay_emits_truncation_marker_at_cap() {
         let (dir, journal) = journal_with_entries("trunc", (REPLAY_LIMIT + 2) as u64);
         let hub = Hub::new();
-        hub.set_journal(journal);
-        let replayed = hub.replay(0);
+        hub.set_journal("a", journal);
+        let replayed = hub.replay(0, None);
         assert_eq!(replayed.len(), REPLAY_LIMIT + 1, "capped read + one marker");
         let last = replayed.last().expect("non-empty");
         assert_eq!(last.name, "replay.truncated");

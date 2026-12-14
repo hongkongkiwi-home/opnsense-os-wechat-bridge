@@ -177,21 +177,30 @@ pub fn build_engine(
 /// logout/poll_running behave.
 pub fn set_engine(state: &SharedState, engine: Arc<crate::engine::Engine>) {
     let (tx, rx) = tokio::sync::watch::channel(false);
-    *super::lock_or_recover(&state.poll_ctl) = Some(tx);
-    *super::lock_or_recover(&state.engine) = Some(engine.clone());
-    state.sse.set_journal(engine.journal.clone());
-    // Subscribe before spawning (see AppState::install_engine) so events
-    // emitted right after install are buffered, not lost.
+    super::lock_or_recover(&state.accounts).insert(
+        engine.account_id.clone(),
+        super::AccountSlot { engine: engine.clone(), poll_ctl: tx },
+    );
+    let mut default = super::lock_or_recover(&state.default_account);
+    if default.is_none() {
+        *default = Some(engine.account_id.clone());
+    }
+    drop(default);
+    state.sse.set_journal(&engine.account_id, engine.journal.clone());
+    // Subscribe before spawning (see AppState::install_account) so events
+    // emitted right after install are buffered, not lost. The poll watch is
+    // minted but engine.run is NOT spawned — scripted transports don't want
+    // a live getupdates loop.
     let bus_rx = engine.subscribe();
     tokio::spawn(super::sse::pump(engine, state.sse.clone(), bus_rx, rx));
 }
 
 /// Full install (poll loop + sse pump) — only for tests whose fake loops a
-/// getupdates tail (qr lifecycle). qr.rs tests call [`AppState::install_engine`]
-/// directly; kept here for symmetry with [`set_engine`].
+/// getupdates tail (qr lifecycle). qr.rs tests call [`AppState::install_account`]
+/// directly.
 #[allow(dead_code)]
 pub fn install_engine(state: &SharedState, engine: Arc<crate::engine::Engine>) {
-    state.install_engine(engine);
+    state.install_account(engine);
 }
 
 /// Raw HTTP/1.1 SSE reader (endpoint tests): sends the GET, accumulates

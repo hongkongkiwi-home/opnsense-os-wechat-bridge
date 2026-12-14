@@ -48,7 +48,7 @@ pub async fn events(
     // journal events with `id <= last` were already replayed, live-only
     // events (no id) always pass.
     let rx = state.sse.subscribe();
-    let replay = state.sse.replay(last_event_id);
+    let replay = state.sse.replay(last_event_id, None);
     let last = last_event_id;
     let live = BroadcastStream::new(rx)
         .filter_map(|res| async move { res.ok() })
@@ -88,7 +88,7 @@ mod tests {
     use super::*;
 
     fn ev(id: Option<u64>, name: &'static str) -> StoredEvent {
-        StoredEvent { id, name, data: serde_json::json!({}) }
+        StoredEvent { account_id: "a".into(), id, name, data: serde_json::json!({}) }
     }
 
     #[test]
