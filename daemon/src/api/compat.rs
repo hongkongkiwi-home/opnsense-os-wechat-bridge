@@ -93,17 +93,17 @@ fn compose_title_text(title: &str, text: &str) -> String {
 /// accepted from queries/bodies but intentionally not carried: this bridge
 /// sends text verbatim today (render modes are a Phase 8 concern).
 pub(crate) struct SendParams {
-    to: String,
-    text: String,
-    title: String,
-    request_id: Option<String>,
-    allow_buffer: bool,
+    pub(crate) to: String,
+    pub(crate) text: String,
+    pub(crate) title: String,
+    pub(crate) request_id: Option<String>,
+    pub(crate) allow_buffer: bool,
 }
 
 /// Merge the query bag with an optional JSON body (body fields win; the
 /// `text`/`content` aliases collapse like yuuouu's
 /// `data.get("text") or data.get("content")`).
-fn send_params(q: &CompatQuery, body: Option<&Value>) -> SendParams {
+pub(crate) fn send_params(q: &CompatQuery, body: Option<&Value>) -> SendParams {
     let pick = |body_key: &str, query: Option<&String>| -> Option<String> {
         if let Some(v) = body.and_then(|b| b.get(body_key)) {
             if let Some(s) = v.as_str() {
@@ -646,6 +646,11 @@ pub(crate) fn compat_router(state: SharedState) -> axum::Router<SharedState> {
         .route("/accounts/qr", post(account_qr))
         .route("/accounts/qr_status", get(account_qr_status))
         .route("/logout", post(logout))
+        .route("/webhook", post(super::webhooks_adapters::webhook_receive))
+        .route(
+            "/webhook/{schema}",
+            post(super::webhooks_adapters::webhook_receive_typed),
+        )
         .fallback(|| async { err_resp(StatusCode::NOT_FOUND, "not found") })
         .method_not_allowed_fallback(|| async {
             err_resp(StatusCode::METHOD_NOT_ALLOWED, "method not allowed")
@@ -1067,6 +1072,8 @@ mod tests {
             "/api/accounts/qr",
             "/api/accounts/qr_status",
             "/api/logout",
+            "/api/webhook",
+            "/api/webhook/grafana",
         ] {
             let r = client.post_empty(path, None).await;
             assert_eq!(r.status, 401, "{path} requires the token");

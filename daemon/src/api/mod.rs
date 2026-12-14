@@ -14,6 +14,7 @@ pub mod send;
 pub mod sse;
 pub mod status;
 pub mod webhooks;
+pub mod webhooks_adapters;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
