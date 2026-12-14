@@ -60,6 +60,7 @@ Layering (all in one crate, `daemon/`):
 | `store/` | Durable state in `data_dir`: `session.json`, `contacts.json`, `inbound.jsonl` (journal), `pending.jsonl`, `cursor.json`, `api-token`, `apps.json`. Atomic writes (tmp+rename), capped JSONL rotation (flash-friendly, no SQLite). |
 | `engine/` | Per-account engine: poll loop, inbound fan-out, outbound serializer (single-flight per contact), delivery state machine (10-message limit, buffering, pull, idempotency), keepalive-free expiry handling driven by upstream responses. |
 | `api/` | axum router: auth middleware (token + CIDR), `/api/v1`, compat routes, facade, webui. |
+| `mcp/` | MCP server for downstream agents (Phase 3b): hand-rolled JSON-RPC on the same axum stack, `/mcp` Streamable HTTP (stateless), token + CIDR auth, preset/explicit tool permissions. |
 | `webhook.rs` | HMAC-SHA256-signed dispatch, bounded retries with backoff, event types. |
 | `webui.rs` | Embedded single-file HTML (QR display, status, recent log). Zero CDN deps (house rule). |
 
@@ -439,6 +440,7 @@ opnsense-os-wechat-bridge/
 │   ├── src/store/{mod,session,cursor,contacts,journal,pending,apps}.rs
 │   ├── src/engine/{mod,poller,outbound,delivery,commands}.rs
 │   ├── src/api/{mod,auth,status,qr,send,messages,events,apps,compat,webhooks_adapters}.rs
+│   ├── src/mcp/{mod,perm,tools}.rs          # MCP server for agents (Phase 3b)
 │   ├── src/webhook.rs            # signed dispatcher
 │   ├── src/markdown.rs           # strip mode (Phase 8)
 │   ├── src/webui.rs  src/webui.html        # embedded, zero CDN deps
@@ -879,6 +881,66 @@ Commit `feat(webhook): signed dispatch with backoff`.
 then on the router: configure plugin (Phase 5 will formalize; for now run the binary manually with
 env vars), QR login from `/ui/`, send to yourself via `/api/v1/send`, receive via `/api/v1/events`.
 This is the first real-world proof — do not proceed until a live WeChat message round-trips.
+
+### Phase 3b — MCP server for downstream agents
+
+**Why**: downstream AI agents (Muse hook, OpenClaw, Claude/other MCP clients) get first-class
+tool access to WeChat through the same daemon — no HTTP client glue per consumer. Hand-rolled
+JSON-RPC 2.0 on the existing axum stack (zero new dependencies; the guard test stays green).
+Transport: MCP Streamable HTTP in **stateless mode** at `POST /mcp` (one JSON response per
+POST; notifications → 202; `GET`/`DELETE` → 405 — no server-initiated SSE, agents poll
+`get_messages`). Batches are rejected (removed from the spec in 2025-06-18). Protocol
+negotiation: `SUPPORTED_PROTOCOL_VERSIONS = ["2025-06-18", "2025-11-25"]`, echo the client's
+when supported, else newest.
+
+**Authentication** (transport level, all enforced before the protocol runs):
+- Dedicated bearer token, separate from the REST API token so agent access can be revoked
+  without touching API consumers: `WECHAT_MCP_TOKEN`, else `data_dir/mcp-token` (0600,
+  auto-generated via `Config::resolve_mcp_token`, same contract as `api-token`).
+- Accepted at `Authorization: Bearer` | `X-Api-Token` | `?token=` (parity with the REST API);
+  constant-time compare (HMAC both sides under a fixed key + `verify_slice`).
+- Optional CIDR allow-list `WECHAT_MCP_ALLOWED_CIDR`; unset → inherits `WECHAT_ALLOWED_CIDR`.
+  Peer IP comes from `ConnectInfo<SocketAddr>` (serve with
+  `into_make_service_with_connect_info`). 401 carries `WWW-Authenticate: Bearer`; 403 for CIDR.
+
+**Permissions** — what an agent may do is config, not code:
+- `WECHAT_MCP_PRESET`: `readonly` (read group) | `agent` (read+send) | `full`
+  (read+send+session; **default** — the daemon's stance is agents fully control WeChat,
+  narrow it for untrusted consumers).
+- `WECHAT_MCP_TOOLS`: explicit comma-separated allow-list that **overrides** the preset;
+  unknown names are a config error (fail loud, never silently expose differently).
+- The gate hides tools from `tools/list` and rejects `tools/call` for non-exposed tools with
+  a vague `-32602 "unknown or not permitted tool"` (typos and hidden tools are
+  indistinguishable — no existence oracle).
+
+| Group | Tools |
+|---|---|
+| read | `bridge_status`, `list_contacts`, `get_messages` (before_seq/limit), `get_delivery` |
+| send | `send_text` (to/text/request_id/allow_buffer), `send_media` (image 10 MiB / video 50 MiB / file, b64), `send_typing`, `flush_pending` |
+| session | `qr_login_start`, `qr_login_status`, `qr_login_verify`, `logout` |
+
+Tool results wrap the canonical API's JSON in a text-content CallToolResult (`isError` true
+on engine errors). `McpContext::call(tool, args)` is the single seam: implemented by the
+Phase 3 `AppState` (engine + ilink login flows + stores), faked in tests — only permitted
+tool names ever reach it.
+
+**Tasks** (module + config landed ahead of the router; mounting is Task 3b.2):
+
+- **Task 3b.1 — protocol + auth + permissions** (done 2026-12-14, ahead of Phase 3):
+  `src/mcp/{mod,perm,tools}.rs`, config knobs (`WECHAT_MCP_ENABLED`, `WECHAT_MCP_TOKEN`,
+  `WECHAT_MCP_ALLOWED_CIDR`, `WECHAT_MCP_PRESET`, `WECHAT_MCP_TOOLS`) with tests;
+  JSON-RPC framing (initialize/ping/tools list/tools call/notifications, -32700/-32600/-32601/
+  -32602), ct-eq auth, CIDR gate, preset/allow-list permission model, tower-oneshot test
+  suite. `WECHAT_MCP_ENABLED=0` default (server off until configured).
+  Commit `feat(mcp): JSON-RPC MCP server — token auth, CIDR gate, permission presets`.
+
+- **Task 3b.2 — mount + real context + plugin config** (~60 min, lands with/after Phase 3):
+  implement `McpContext` on `AppState` (status snapshot, contacts, journal paging, send
+  via `engine.outbound`, login flows, delivery lookup), merge `mcp::router(mcp_state)` into
+  the API router, serve with connect info, and add the five `WECHAT_MCP_*` fields to the
+  OPNsense plugin form (Phase 5 section). Docs: README/llms.txt agent-onboarding snippet
+  (claude_desktop_config / mcp config JSON pointing at `http://<router>:9511/mcp`).
+  Commit `feat(mcp): mount /mcp with engine-backed tools`.
 
 ### Phase 4 — Compatibility layer
 
