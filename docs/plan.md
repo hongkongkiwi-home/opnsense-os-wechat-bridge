@@ -1207,37 +1207,34 @@ download/decrypt (ilink/media.rs), echo delivery confirmation, webhook HMAC sign
 string parsing. Outbound voice static 400 is CORRECT (muse/hermes/openclaw all report upstream
 accepts but silently drops; the Java SDK "voice support" fails the same way invisibly).
 
-Landed from the survey:
-- `POST /api/send_voice` + `POST /api/send_reference` yuuouu compat routes (commit 5e22699).
-- `ilink/bot/msg/notifystart|notifystop` around the poll lifecycle (commit 196fb8e).
+Landed from the survey (2026-12-15):
+- yuuouu compat: `POST /api/send_voice` (SILK-only, native voice_item 16-bit/8 kHz, silent-drop
+  caveat documented), `POST /api/send_reference` (`[引用:…]` text fallback with
+  `native_reference:false, fallback:"text_quote"`), `GET /api/delivery?message_id=` (fixed-shape
+  parity, stage by entry id or `out-{message_id}`).
+- Protocol: `ilink/bot/msg/notifystart|notifystop` around the poll lifecycle (non-fatal).
+- Alerts (wx-bot alerts.ts pattern): poller Unreachable/Recovered events (10 failed rounds,
+  once per streak) + engine `send_alert` to `WECHAT_ALERT_TO` (default filehelper; empty
+  disables) on session_expired / unreachable / recovered. Tokenless proactive send, bypasses
+  gate + journal.
+- Quote resolution (muse/openclaw pattern): `store/quotes.rs` (message_id → text/media_path +
+  svr_id index, 2000-entry cap, 30-day TTL), inbound recording, fan-out payloads carry resolved
+  `quoted_text` via the hermes shape ladder (cache → inline item text → title → `[引用: msg <id>]`).
+- Acctweb real-name verification (openclaw pattern): `ilink/acctweb.rs` get_auth_url /
+  query_auth_result; `QrLogin::start_with_ticket` POST `get_bot_qrcode` variant;
+  `POST|GET /api/v1/qr/realname` fetch + poll; `qr/start` consumes the stored ticket.
 
-Follow-up tasks (ranked, with source evidence):
-
-1. **Acctweb real-name verification flow** — for `need_verifycode`/
-   `confirmed_but_need_verifycode`/`binded_redirect` logins WeChat may demand real-name auth:
-   `GET weixin110.qq.com/security/acct/botrealnameverifycgi?step=get_auth_url` →
-   `{bot_spam_ticket, auth_url, expire_time}`, poll `step=query_auth_result&bot_spam_ticket=…`
-   → `auth_status`; the ticket is then fed to the second `get_bot_qrcode` POST. Evidence:
-   openclaw src/auth/bot-spam-ticket.ts:12-113, src/auth/login-qr.ts:174-189, docs/protocol.md:140-209.
-   Expose: `/api/v1/qr/verify_auth_url` + wire into login.rs states.
-2. **Quote resolution service** — inbound `ref_msg` carries only ids + `partial_text
-   {start,end,startindex,endindex,quotemd5}`; resolve against a local msg_id→{text,media_path}
-   cache with `svr_id→msg_id` map, 30-day TTL, quotemd5 verification. Evidence: muse
-   ilink.py:87-89,1064-1148; openclaw src/messaging/partial-quote.ts:27-59, quote-store.ts:103-106;
-   hermes adapter.py:572-608 (4 ref_msg shapes, degrade to `[引用: msg <id>]` markers). Daemon
-   currently surfaces raw ref_msg JSON only. Enrich webhook/SSE/message payloads with
-   `quoted_text`/`quoted_media`.
-3. **Session self-alerts** — configurable `alert_to` contact; deliver `ilink_unreachable` /
-   `session_expired` / `recovered` over the bot itself (filehelper default). Evidence: wx-bot
-   packages/core/src/alerts.ts:12-16,78-85. Careful: after real expiry the bot cannot send —
-   alert on unreachable/recovered and on the pre-expiry stale window.
-4. **Delivery overflow compat fields** — yuuouu `/api/delivery` also returns
-   `pending_message_id`, `overflow_session_id` (yuuouu api_handlers.py:660-683); our delivery
-   envelope has stage + blocked_reason already. Add the two fields for strict parity.
-5. **SILK decode (deferred)** — inbound `.silk` served verbatim; full playback needs a SILK v3
-   decoder. No maintained pure-Rust decoder exists; house zero-C-dependency rule blocks
-   pilk/silk-wasm (C/WASM). Keep serving `voice_item.text` (Tencent STT) as the transcript of
-   record; revisit only if a credible pure-Rust decoder appears.
+Remaining refinements (from the four follow-ups, now mostly shipped):
+- Quote `partial_text {start,end,startindex,endindex,quotemd5}` verification (openclaw
+  partial-quote.ts) — we resolve whole-message text; substring quotes fall back to cache-full
+  text without quotemd5 checking.
+- Session-alert plumbing to the OPNsense GUI widget (bell icon on session_expired) — the bot
+  self-alert ships; the GUI hook is Task 5.x territory.
+- Delivery overflow compat fields return null (gate keeps stage only); wire real values if a
+  consumer ever asks.
+- SILK decode (deferred): inbound `.silk` served verbatim; playback needs a SILK v3 decoder —
+  no maintained pure-Rust decoder exists and the zero-C-dependency rule blocks pilk/silk-wasm.
+  `voice_item.text` (Tencent STT) stays the transcript of record.
 
 Negative space (do NOT build): contacts browsing, group/room messaging, Moments — the iLink
 bot protocol has no such endpoints and cannot read the main account's chats (muse-wechat-ilink-skill
