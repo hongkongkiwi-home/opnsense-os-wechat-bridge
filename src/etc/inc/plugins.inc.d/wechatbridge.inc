@@ -3,7 +3,7 @@
 function wechatbridge_enabled()
 {
     $model = new \OPNsense\WechatBridge\General();
-    return (string)$model->general->enabled === '1';
+    return (string)$model->enabled === '1';
 }
 
 function wechatbridge_syslog()
@@ -19,7 +19,7 @@ function wechatbridge_services()
 {
     $services = [];
     $model = new \OPNsense\WechatBridge\General();
-    if ((string)$model->general->enabled !== '1') {
+    if ((string)$model->enabled !== '1') {
         return $services;
     }
     $services[] = [

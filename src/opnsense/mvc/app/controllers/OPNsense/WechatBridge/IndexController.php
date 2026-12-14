@@ -10,6 +10,7 @@ class IndexController extends BaseIndexController
     {
         $model = new \OPNsense\WechatBridge\General();
         $this->view->generalForm = $this->getForm('general');
-        $this->view->listenPort = (string)$model->general->listen_port;
+        $this->view->listenPort = (string)$model->listen_port;
+        $this->view->pick('OPNsense/WechatBridge/index');
     }
 }

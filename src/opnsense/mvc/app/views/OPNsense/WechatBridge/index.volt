@@ -274,6 +274,7 @@ $(document).ready(function () {
             <button id="btn-wx-start" class="btn btn-success btn-sm"><i class="fa fa-play"></i> {{ lang._('Start') }}</button>
             <button id="btn-wx-restart" class="btn btn-warning btn-sm"><i class="fa fa-refresh"></i> {{ lang._('Restart') }}</button>
             <button id="btn-wx-stop" class="btn btn-danger btn-sm"><i class="fa fa-stop"></i> {{ lang._('Stop') }}</button>
+            <button id="btn-wx-logout" class="btn btn-danger btn-sm" disabled><i class="fa fa-unlink"></i> {{ lang._('Unlink device') }}</button>
         </div>
         <button id="btn-wx-refresh" class="btn btn-default btn-sm"><i class="fa fa-sync"></i> {{ lang._('Refresh') }}</button>
     </div>
@@ -324,10 +325,6 @@ $(document).ready(function () {
                     <div class="text-muted">{{ lang._('No QR yet.') }}</div>
                 </div>
                 <div id="wx-qr-state" class="text-muted" style="margin-top:8px;"></div>
-                <div style="margin-top:8px;">
-                    <button id="btn-wx-qr" class="btn btn-primary btn-sm"><i class="fa fa-qrcode"></i> {{ lang._('New QR') }}</button>
-                    <span id="wx-qr-exp" class="text-muted" style="margin-left:8px;"></span>
-                </div>
             </div>
         </div>
         <div class="row" id="wx-verify-panel" style="display:none;">
@@ -341,10 +338,11 @@ $(document).ready(function () {
                         <button id="btn-wx-verify" class="btn btn-primary">{{ lang._('Verify') }}</button>
                     </span>
                 </div>
-                <div style="margin-top:16px;">
-                    <button id="btn-wx-logout" class="btn btn-danger btn-sm" disabled><i class="fa fa-unlink"></i> {{ lang._('Unlink device') }}</button>
-                </div>
             </div>
+        </div>
+        <div style="margin-top:10px;">
+            <button id="btn-wx-qr" class="btn btn-primary btn-sm"><i class="fa fa-qrcode"></i> {{ lang._('New QR') }}</button>
+            <span id="wx-qr-exp" class="text-muted" style="margin-left:8px;"></span>
         </div>
     </div>
 
