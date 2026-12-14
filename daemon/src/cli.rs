@@ -289,6 +289,10 @@ fn parse_general_section(xml: &str) -> HashMap<String, String> {
                     stack.len() >= 2 && stack[stack.len() - 2] == "WechatBridge" && stack[stack.len() - 1] == "general";
                 if in_general {
                     current_tag = Some(name.clone());
+                } else {
+                    // A Start nested under a tracked child: any text inside
+                    // it belongs to the nested element, not the outer tag.
+                    current_tag = None;
                 }
                 stack.push(name);
             }
@@ -367,6 +371,21 @@ mod tests {
     </general>
   </WechatBridge>
 </opnsense>"#;
+
+    #[test]
+    fn parse_general_section_ignores_nested_element_text() {
+        // A Start nested under a general child must not leak its text into
+        // the outer tag (review nit): <key><nested>2</nested></key> leaves
+        // the container without a value and never invents a "nested" key.
+        let xml = r#"<opnsense><WechatBridge><general><key>1<nested>2</nested><flag/></key></general></WechatBridge></opnsense>"#;
+        let out = parse_general_section(xml);
+        assert_eq!(out.get("key").map(String::as_str), Some("1"));
+        assert!(!out.contains_key("nested"), "{out:?}");
+        assert!(!out.contains_key("flag"), "nested empty element is not a general child: {out:?}");
+        let nested_only = r#"<opnsense><WechatBridge><general><key><sub>2</sub></key></general></WechatBridge></opnsense>"#;
+        let out = parse_general_section(nested_only);
+        assert!(out.is_empty(), "container without direct text collects nothing: {out:?}");
+    }
 
     #[test]
     fn config_xml_parses_model_fields() {

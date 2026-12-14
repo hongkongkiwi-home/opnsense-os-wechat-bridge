@@ -61,7 +61,13 @@ pub async fn serve(State(state): State<SharedState>, Path(file): Path<String>) -
     }
     match tokio::fs::read(&path).await {
         Ok(bytes) => (
-            [(header::CONTENT_TYPE, content_type(&file))],
+            [
+                (header::CONTENT_TYPE, content_type(&file)),
+                // Never cached outside this origin and never MIME-sniffed
+                // (user-generated content).
+                (header::CACHE_CONTROL, "private, no-store"),
+                (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            ],
             bytes,
         )
             .into_response(),

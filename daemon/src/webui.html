@@ -88,7 +88,13 @@ const api = (path, opts = {}) => {
   return fetch(path, Object.assign({}, opts, { headers }));
 };
 const j = (r) => r.json().catch(() => ({}));
-const say = (text, cls) => { $("msg").innerHTML = `<span class="${cls || ""}">${text}</span>`; };
+const say = (text, cls) => {
+  // textContent (never markup): bot/contact text arrives untrusted.
+  const span = document.createElement("span");
+  if (cls) span.className = cls;
+  span.textContent = text;
+  $("msg").replaceChildren(span);
+};
 const esc = (s) => String(s == null ? "" : s).replace(/[&<>"]/g, (c) =>
   ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
 

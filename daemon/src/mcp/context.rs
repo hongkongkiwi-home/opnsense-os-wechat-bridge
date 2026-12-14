@@ -75,8 +75,9 @@ async fn run_tool(
         "list_contacts" => Ok((200, contacts_payload(state).map_err(status_msg)?)),
         "get_messages" => {
             let before_seq = args.get("before_seq").and_then(Value::as_u64);
+            let after_seq = args.get("after_seq").and_then(Value::as_u64);
             let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(50) as usize;
-            let value = messages_payload(state, before_seq, None, limit)
+            let value = messages_payload(state, before_seq, after_seq, limit)
                 .await
                 .map_err(status_msg)?;
             Ok((200, value))
@@ -427,6 +428,17 @@ mod tests {
             .map(|m| m["seq"].as_u64().unwrap())
             .collect();
         assert_eq!(seqs, vec![2, 1], "before_seq pages newest-first: {payload}");
+        // after_seq cursor (parity with /api/v1/messages): entries strictly
+        // newer, oldest first.
+        let result = call_tool(&client, &mcp_token, "get_messages", json!({"after_seq": 1})).await;
+        let payload = result_payload(&result);
+        let seqs: Vec<u64> = payload["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["seq"].as_u64().unwrap())
+            .collect();
+        assert_eq!(seqs, vec![2, 3], "after_seq pages oldest-first: {payload}");
         std::fs::remove_dir_all(dir).ok();
     }
 }

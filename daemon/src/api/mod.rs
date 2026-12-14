@@ -172,6 +172,12 @@ pub fn router(state: SharedState) -> Router {
         // Unknown /api/v1 paths still answer with the JSON envelope — and
         // keep the router non-empty so the auth layer actually runs.
         .fallback(|| async { err_resp(StatusCode::NOT_FOUND, "not found") })
+        // GET on a POST-only route (and friends) answers with the same
+        // JSON envelope instead of axum's empty 405 — both fallbacks sit
+        // inside the auth layer.
+        .method_not_allowed_fallback(|| async {
+            err_resp(StatusCode::METHOD_NOT_ALLOWED, "method not allowed")
+        })
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             auth::auth,
@@ -272,6 +278,17 @@ mod tests {
         let (status, body) = probe("", "/api/v1/__nope", Some(TEST_TOKEN)).await;
         assert_eq!(status, 404, "past auth; the JSON fallback answers");
         assert_eq!(body["error"], "not found");
+    }
+
+    #[tokio::test]
+    async fn get_on_post_only_route_is_a_json_405() {
+        let (status, body) = probe("", "/api/v1/send", Some(TEST_TOKEN)).await;
+        assert_eq!(status, 405);
+        assert_eq!(body["ok"], false);
+        assert_eq!(body["error"], "method not allowed");
+        let (status, body) = probe("", "/api/v1/pull", Some(TEST_TOKEN)).await;
+        assert_eq!(status, 405);
+        assert_eq!(body["error"], "method not allowed");
     }
 
     #[tokio::test]

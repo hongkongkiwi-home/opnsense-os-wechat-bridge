@@ -43,7 +43,7 @@ fn supplied_token(req: &Request) -> Option<String> {
     if let Some(token) = headers
         .get(header::AUTHORIZATION)
         .and_then(|raw| raw.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "))
+        .and_then(bearer_token)
     {
         return Some(token.trim().to_string());
     }
@@ -53,20 +53,31 @@ fn supplied_token(req: &Request) -> Option<String> {
     query_token(req.uri().query())
 }
 
-/// Minimal `?token=` extraction (no url crate: split on `&`, percent-decode).
+/// Case-insensitive `bearer ` scheme prefix (RFC 9110: the auth scheme is
+/// case-insensitive; the token itself stays exact). Shared with the MCP
+/// gate so both surfaces accept the same spellings. The constant-time
+/// comparison happens later in `ct_eq` — unchanged.
+pub(crate) fn bearer_token(value: &str) -> Option<&str> {
+    const PREFIX_LEN: usize = "bearer ".len();
+    value
+        .get(..PREFIX_LEN)
+        .filter(|p| p.eq_ignore_ascii_case("bearer "))
+        .map(|_| &value[PREFIX_LEN..])
+}
+
+/// Minimal `?token=` extraction (no url crate: split on `&`,
+/// percent-decode). `find_map` so a bare flag before `token=` (`?flag&token=t`)
+/// does not abort the scan.
 fn query_token(query: Option<&str>) -> Option<String> {
-    let query = query?;
-    for pair in query.split('&') {
+    query?.split('&').find_map(|pair| {
         let (k, v) = pair.split_once('=')?;
         if k != "token" {
-            continue;
+            return None;
         }
-        let decoded = percent_encoding::percent_decode_str(v);
-        let decoded = decoded.decode_utf8().ok()?;
+        let decoded = percent_encoding::percent_decode_str(v).decode_utf8().ok()?;
         let trimmed = decoded.trim();
-        return (!trimmed.is_empty()).then(|| trimmed.to_string());
-    }
-    None
+        (!trimmed.is_empty()).then(|| trimmed.to_string())
+    })
 }
 
 /// Constant-time equality: the supplied token is HMAC'd under the expected
@@ -121,5 +132,26 @@ mod tests {
         assert_eq!(query_token(Some("a=1")), None);
         assert_eq!(query_token(Some("token=")), None);
         assert_eq!(query_token(None), None);
+    }
+
+    #[test]
+    fn query_token_survives_a_bare_flag_before_token() {
+        // `?flag&token=…`: the flag pair has no '=' — the scan must
+        // continue to the token pair (review finding 7).
+        assert_eq!(query_token(Some("flag&token=correct")), Some("correct".into()));
+        assert_eq!(query_token(Some("flag&token=correct&x=1")), Some("correct".into()));
+    }
+
+    #[test]
+    fn bearer_prefix_is_case_insensitive() {
+        assert_eq!(bearer_token("Bearer tok"), Some("tok"));
+        assert_eq!(bearer_token("bearer tok"), Some("tok"));
+        assert_eq!(bearer_token("BEARER tok"), Some("tok"));
+        assert_eq!(bearer_token("bEaReR tok"), Some("tok"));
+        assert_eq!(bearer_token("Basic tok"), None);
+        assert_eq!(bearer_token("bearer"), None);
+        assert_eq!(bearer_token("bearerx tok"), None);
+        // The token itself keeps its case (exact compare later in ct_eq).
+        assert_eq!(bearer_token("Bearer ToK"), Some("ToK"));
     }
 }

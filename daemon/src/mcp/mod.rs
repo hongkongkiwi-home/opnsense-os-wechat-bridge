@@ -136,10 +136,11 @@ fn ct_eq(a: &str, b: &str) -> bool {
 }
 
 /// Bearer token from `Authorization`, `X-Api-Token` or `?token=` — the same
-/// three locations the REST API accepts.
+/// three locations and the same case-insensitive `bearer ` prefix the REST
+/// API accepts (shared helper; constant-time compare unchanged).
 fn supplied_token(headers: &HeaderMap, query: Option<&str>) -> Option<String> {
     if let Some(v) = headers.get("authorization").and_then(|v| v.to_str().ok())
-        && let Some(token) = v.strip_prefix("Bearer ").or_else(|| v.strip_prefix("bearer "))
+        && let Some(token) = crate::api::auth::bearer_token(v)
     {
         return Some(token.trim().to_string());
     }
@@ -831,10 +832,18 @@ mod tests {
         let mut headers = HeaderMap::new();
         headers.insert("authorization", "Bearer abc".parse().unwrap());
         assert_eq!(supplied_token(&headers, None).as_deref(), Some("abc"));
+        // Case-insensitive scheme (unified with the REST gate).
+        headers.remove("authorization");
+        headers.insert("authorization", "bearer abc".parse().unwrap());
+        assert_eq!(supplied_token(&headers, None).as_deref(), Some("abc"));
+        headers.insert("authorization", "BEARER abc".parse().unwrap());
+        assert_eq!(supplied_token(&headers, None).as_deref(), Some("abc"));
         headers.remove("authorization");
         headers.insert("x-api-token", " xyz ".parse().unwrap());
         assert_eq!(supplied_token(&headers, None).as_deref(), Some("xyz"));
         assert_eq!(supplied_token(&HeaderMap::new(), Some("a=1&token=q7")).as_deref(), Some("q7"));
+        // A bare flag before token= must not abort the query scan.
+        assert_eq!(supplied_token(&HeaderMap::new(), Some("flag&token=q7")).as_deref(), Some("q7"));
         assert_eq!(supplied_token(&HeaderMap::new(), Some("a=1")), None);
     }
 

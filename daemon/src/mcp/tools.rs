@@ -52,11 +52,13 @@ static TOOLS: std::sync::LazyLock<Vec<ToolDesc>> = std::sync::LazyLock::new(|| {
         name: "get_messages",
         group: Group::Read,
         description: "Message history from the bridge journal (both directions), \
-                      newest last. Page backwards with before_seq.",
+                      newest last. Page backwards with before_seq or poll forward \
+                      with after_seq (cursor parity with /api/v1/messages).",
         input_schema: json!({
             "type": "object",
             "properties": {
                 "before_seq": {"type": "integer", "description": "Return entries strictly older than this journal seq"},
+                "after_seq": {"type": "integer", "description": "Cursor: return entries strictly newer than this journal seq (oldest first)"},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 500, "description": "Max entries (default 50)"}
             },
             "additionalProperties": false

@@ -68,13 +68,20 @@ pub(crate) async fn qr_start_core(state: &SharedState) -> Response {
         "qrcode_svg": svg,
         "expires_in": QR_TTL_SECS,
     });
-    lock_or_recover(&state.qr).insert(
-        login.login_id.clone(),
-        QrEntry {
-            login,
-            deadline: Instant::now() + Duration::from_secs(QR_TTL_SECS),
-        },
-    );
+    {
+        // Opportunistic prune: deadline-elapsed entries die here too, so
+        // abandoned logins cannot leak (review finding 9).
+        let mut qrs = lock_or_recover(&state.qr);
+        let now = Instant::now();
+        qrs.retain(|_, e| now < e.deadline);
+        qrs.insert(
+            login.login_id.clone(),
+            QrEntry {
+                login,
+                deadline: Instant::now() + Duration::from_secs(QR_TTL_SECS),
+            },
+        );
+    }
     Json(body).into_response()
 }
 
@@ -105,8 +112,16 @@ pub(crate) async fn poll_step(
 ) -> Response {
     // Take the entry out (single-flight per login: a concurrent poll of the
     // same id 404s until this round finishes), so no state lock is held
-    // across the network round trip.
-    let mut entry = match lock_or_recover(&state.qr).remove(&login_id) {
+    // across the network round trip. Other deadline-elapsed entries are
+    // opportunistically pruned here; the polled entry keeps its explicit
+    // "expired" response below.
+    let entry = {
+        let mut qrs = lock_or_recover(&state.qr);
+        let now = Instant::now();
+        qrs.retain(|id, e| id == &login_id || now < e.deadline);
+        qrs.remove(&login_id)
+    };
+    let mut entry = match entry {
         Some(entry) => entry,
         None => return err_resp(StatusCode::NOT_FOUND, "unknown or expired login_id"),
     };
@@ -426,13 +441,16 @@ mod tests {
 
         // The SSE client connects BEFORE the confirm request — the login
         // event must still reach it (pump subscribes at install, before
-        // notify_login fires).
+        // notify_login fires). The settle sleep lets the GET /events
+        // handler reach its bus subscribe before the verify POST fires
+        // (same pattern as the SSE tests in messages.rs).
         let reader = tokio::spawn(read_sse(
             addr,
             format!("/api/v1/events?token={TEST_TOKEN}"),
             Vec::new(),
             std::time::Duration::from_millis(1500),
         ));
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
         let r = client
             .post_json(
                 "/api/v1/qr/verify",
@@ -448,6 +466,34 @@ mod tests {
             frames.iter().any(|f| f.contains("event: login")),
             "SSE client connected before confirm must receive login: {frames:?}"
         );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn start_prunes_deadline_elapsed_entries() {
+        let fake = Arc::new(FakeTransport::new_looping(vec![
+            json_resp(&json!({"ret":0,"qrcode":"lid-1","qrcode_img_content":"https://liteapp.weixin.qq.com/q/lid-1"})),
+            json_resp(&json!({"ret":0,"qrcode":"lid-2","qrcode_img_content":"https://liteapp.weixin.qq.com/q/lid-2"})),
+        ]));
+        let (state, dir, _fake) = test_state_with("", fake);
+        let addr = spawn_app(state.clone()).await;
+        let client = TestClient::new(addr);
+
+        let r = client.post_empty("/api/v1/qr/start", Some(TEST_TOKEN)).await;
+        assert_eq!(r.json()["login_id"], "lid-1");
+        // Expire lid-1 in place (its window elapsed).
+        {
+            let mut qrs = lock_or_recover(&state.qr);
+            qrs.get_mut("lid-1")
+                .expect("lid-1 entry")
+                .deadline = std::time::Instant::now() - std::time::Duration::from_secs(1);
+        }
+        // A subsequent start opportunistically prunes the dead entry.
+        let r = client.post_empty("/api/v1/qr/start", Some(TEST_TOKEN)).await;
+        assert_eq!(r.json()["login_id"], "lid-2");
+        let qrs = lock_or_recover(&state.qr);
+        assert!(!qrs.contains_key("lid-1"), "expired entry pruned by start");
+        assert!(qrs.contains_key("lid-2"), "live entry kept");
         std::fs::remove_dir_all(dir).ok();
     }
 
