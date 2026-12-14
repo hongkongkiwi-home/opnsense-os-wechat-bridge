@@ -1,0 +1,26 @@
+//! wechatbridge-daemon — always-on WeChat iLink bridge daemon for OPNsense.
+//!
+//! Phase 0 skeleton: parse `WECHAT_*` env config, init logging, emit a
+//! startup line. HTTP API, poller and stores arrive in later phases.
+
+mod config;
+
+fn main() {
+    let cfg = match config::Config::from_env() {
+        Ok(cfg) => cfg,
+        Err(e) => {
+            eprintln!("wechatbridge-daemon: config error: {e}");
+            std::process::exit(2);
+        }
+    };
+    env_logger::Builder::new()
+        .filter_level(cfg.log_level.parse().unwrap_or(log::LevelFilter::Info))
+        .format_timestamp_secs()
+        .init();
+    log::info!(
+        "wechatbridge-daemon {} starting: listen={} data_dir={}",
+        env!("CARGO_PKG_VERSION"),
+        cfg.listen,
+        cfg.data_dir.display()
+    );
+}
