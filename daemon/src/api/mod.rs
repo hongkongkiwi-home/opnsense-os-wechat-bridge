@@ -5,6 +5,7 @@
 //! values onto HTTP in one place (`api::send`) so engine evolution stays local.
 
 pub mod auth;
+pub mod apps;
 pub mod compat;
 pub mod events;
 pub mod media;
@@ -21,7 +22,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
 use axum::response::{IntoResponse, Response};
-use axum::{http::StatusCode, routing::{get, post}, Json, Router};
+use axum::{http::StatusCode, routing::{delete, get, post}, Json, Router};
 use serde_json::json;
 use tokio::sync::watch;
 
@@ -61,6 +62,11 @@ pub struct AppState {
     pub mcp: std::sync::OnceLock<crate::mcp::McpState<SharedState>>,
     /// SSE hub: ring + live fan-out for `/api/v1/events`.
     pub sse: sse::Hub,
+    /// Facade app credentials (`apps.json`, §Task 6.1).
+    pub apps: apps::AppStore,
+    /// How long the facade `getupdates` long poll holds when the journal is
+    /// quiet (§Task 6.2; tests shorten this).
+    pub facade_hold: std::time::Duration,
 }
 
 pub type SharedState = Arc<AppState>;
@@ -79,6 +85,7 @@ impl AppState {
         transport: Arc<dyn Transport>,
         webhook: WebhookDispatcher,
     ) -> Self {
+        let data_dir = cfg.data_dir.clone();
         Self {
             cfg,
             token,
@@ -90,6 +97,8 @@ impl AppState {
             qr: qr::qr_map(),
             mcp: std::sync::OnceLock::new(),
             sse: sse::Hub::new(),
+            apps: apps::AppStore::load(&data_dir),
+            facade_hold: std::time::Duration::from_secs(25),
         }
     }
 
@@ -175,6 +184,11 @@ pub fn router(state: SharedState) -> Router {
         .route("/delivery", get(messages::delivery))
         .route("/events", get(events::events))
         .route("/webhook/test", post(webhooks::webhook_test))
+        .route(
+            "/ilink/apps",
+            post(apps::create).get(apps::list),
+        )
+        .route("/ilink/apps/{name}", delete(apps::revoke))
         // Unknown /api/v1 paths still answer with the JSON envelope — and
         // keep the router non-empty so the auth layer actually runs.
         .fallback(|| async { err_resp(StatusCode::NOT_FOUND, "not found") })
