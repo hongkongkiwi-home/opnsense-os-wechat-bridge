@@ -4,6 +4,7 @@
 
 pub mod errors;
 pub mod login;
+pub mod media;
 pub mod poll;
 pub mod send;
 pub mod types;

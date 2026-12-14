@@ -81,6 +81,15 @@ impl From<serde_json::Error> for IlinkError {
     }
 }
 
+impl From<http::Error> for IlinkError {
+    fn from(e: http::Error) -> Self {
+        IlinkError::Upstream {
+            code: -1,
+            errmsg: format!("invalid request: {e}"),
+        }
+    }
+}
+
 impl From<std::io::Error> for IlinkError {
     fn from(e: std::io::Error) -> Self {
         IlinkError::Net(NetError::Io(e))
