@@ -57,6 +57,42 @@ fn caller_name(caller: &Caller) -> String {
     }
 }
 
+/// The account a facade caller is pinned to (§Phase 7): an app's mint-time
+/// `account` binding wins; the main token may scope via the same
+/// `X-Wechat-Account`/`?account_id=` extractor as `/api/v1`. None = the
+/// default account (unbound app = every account only for `getupdates`
+/// fan-out; sends still need one engine → default).
+fn caller_account(
+    state: &SharedState,
+    caller: &Caller,
+    scope: &super::accounts::AccountScope,
+) -> Option<String> {
+    if let Caller::App(name) = caller {
+        return state
+            .apps
+            .list()
+            .into_iter()
+            .find(|a| &a.name == name)
+            .and_then(|a| a.account);
+    }
+    scope.0.clone()
+}
+
+/// Engine resolution in the facade envelope: unknown account → 404, no
+/// session → 503 (both `ret:-1` shaped).
+fn facade_engine(
+    state: &SharedState,
+    account: Option<&str>,
+) -> Result<std::sync::Arc<Engine>, Response> {
+    state.engine_for(account).map_err(|e| {
+        if e.starts_with("unknown account") {
+            facade_err(StatusCode::NOT_FOUND, e)
+        } else {
+            facade_err(StatusCode::SERVICE_UNAVAILABLE, "not logged in")
+        }
+    })
+}
+
 /// The facade error envelope — mirrors upstream so clients checking `ret`
 /// see one shape for every failure (§ground rules).
 fn facade_err(status: StatusCode, msg: impl std::fmt::Display) -> Response {
@@ -156,10 +192,13 @@ fn facade_msgs(journal: &Journal, from_seq: u64) -> (Vec<Value>, u64) {
 pub async fn getupdates(
     State(state): State<SharedState>,
     Extension(caller): Extension<Caller>,
+    scope: super::accounts::AccountScope,
     bytes: Bytes,
 ) -> Response {
-    let Some(engine) = state.engine() else {
-        return facade_err(StatusCode::SERVICE_UNAVAILABLE, "not logged in");
+    let bound = caller_account(&state, &caller, &scope);
+    let engine = match facade_engine(&state, bound.as_deref()) {
+        Ok(e) => e,
+        Err(resp) => return resp,
     };
     let name = caller_name(&caller);
     let body = parse_body(&bytes);
@@ -189,7 +228,7 @@ pub async fn getupdates(
 
     let (mut msgs, mut new_seq) = facade_msgs(&engine.journal, from_seq);
     if msgs.is_empty() {
-        let (held, held_seq) = hold_for_growth(&state, &engine, from_seq).await;
+        let (held, held_seq) = hold_for_growth(&state, &engine, from_seq, bound.as_deref()).await;
         if !held.is_empty() {
             msgs.extend(held);
             new_seq = held_seq;
@@ -223,11 +262,12 @@ async fn hold_for_growth(
     state: &SharedState,
     engine: &std::sync::Arc<Engine>,
     from_seq: u64,
+    account: Option<&str>,
 ) -> (Vec<Value>, u64) {
     let deadline = tokio::time::Instant::now()
         + Duration::from_millis(state.facade_hold_ms.load(std::sync::atomic::Ordering::Relaxed));
     let mut events = engine.subscribe();
-    let mut shutdown = state.poll_ctl_subscribe();
+    let mut shutdown = state.poll_ctl_subscribe_for(account);
     loop {
         let shutdown_fut = async {
             match shutdown.as_mut() {
@@ -347,13 +387,22 @@ fn map_send(resp: &SendResponse) -> Value {
 /// getuploadurl fails fast, see docs/facade.md).
 pub async fn sendmessage(
     State(state): State<SharedState>,
-    Extension(_caller): Extension<Caller>,
+    Extension(caller): Extension<Caller>,
+    scope: super::accounts::AccountScope,
     bytes: Bytes,
 ) -> Response {
-    let Some(engine) = state.engine() else {
-        return facade_err(StatusCode::SERVICE_UNAVAILABLE, "not logged in");
-    };
     let body = parse_body(&bytes);
+    // Send routing (§Phase 7): explicit body `account` wins, then the
+    // app's mint-time binding / main-token scope, then the default.
+    let account = body
+        .get("account")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .or_else(|| caller_account(&state, &caller, &scope));
+    let engine = match facade_engine(&state, account.as_deref()) {
+        Ok(e) => e,
+        Err(resp) => return resp,
+    };
     let msg = body.get("msg").unwrap_or(&Value::Null);
     let to = msg
         .get("to_user_id")
@@ -431,9 +480,11 @@ async fn forward_json(
     path: &str,
     body: Value,
     timeout: Duration,
+    account: Option<&str>,
 ) -> Response {
-    let Some(engine) = state.engine() else {
-        return facade_err(StatusCode::SERVICE_UNAVAILABLE, "not logged in");
+    let engine = match facade_engine(state, account) {
+        Ok(e) => e,
+        Err(resp) => return resp,
     };
     let req = build_with_body(&engine.headers, path, None, &body);
     match crate::ilink::send(&*state.transport, req, timeout).await {
@@ -451,14 +502,17 @@ async fn forward_json(
 /// bridge's session is the bot session).
 pub async fn getconfig(
     State(state): State<SharedState>,
-    Extension(_caller): Extension<Caller>,
+    Extension(caller): Extension<Caller>,
+    scope: super::accounts::AccountScope,
     bytes: Bytes,
 ) -> Response {
+    let account = caller_account(&state, &caller, &scope);
     forward_json(
         &state,
         "/ilink/bot/getconfig",
         parse_body(&bytes),
         crate::ilink::typing::TYPING_TIMEOUT,
+        account.as_deref(),
     )
     .await
 }
@@ -466,14 +520,17 @@ pub async fn getconfig(
 /// POST /ilink/bot/sendtyping — typing status with the client's ticket.
 pub async fn sendtyping(
     State(state): State<SharedState>,
-    Extension(_caller): Extension<Caller>,
+    Extension(caller): Extension<Caller>,
+    scope: super::accounts::AccountScope,
     bytes: Bytes,
 ) -> Response {
+    let account = caller_account(&state, &caller, &scope);
     forward_json(
         &state,
         "/ilink/bot/sendtyping",
         parse_body(&bytes),
         crate::ilink::typing::TYPING_TIMEOUT,
+        account.as_deref(),
     )
     .await
 }
@@ -500,10 +557,10 @@ pub async fn notify_noop() -> Response {
     (StatusCode::OK, Json(json!({"ret": 0, "errmsg": ""}))).into_response()
 }
 
-/// The QR gate: while the bridge is logged in the QR endpoints answer 409 —
-/// clients must use `POST /api/v1/ilink/apps` instead of logging in.
+/// The QR gate: while ANY identity is logged in, the QR endpoints answer
+/// 409 — clients must use `POST /api/v1/ilink/apps` instead of logging in.
 fn qr_gate(state: &SharedState) -> Result<(), Response> {
-    if state.engine().is_some() {
+    if !super::lock_or_recover(&state.accounts).is_empty() {
         return Err((
             StatusCode::CONFLICT,
             Json(json!({
@@ -960,6 +1017,82 @@ mod tests {
         assert_eq!(s, 503);
         assert_eq!(v["ret"], -1);
         assert_eq!(v["errmsg"], "not logged in");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn app_account_binding_scopes_getupdates() {
+        // §Phase 7: an app minted with {"account": …} polls only that
+        // identity's journal; the main token defaults to the default
+        // account; unknown-account mints are rejected 404.
+        let (state, dir, _fake) = test_state("");
+        let e1 = build_engine(&state, "acct-1");
+        let e2 = build_engine(&state, "acct-2");
+        set_engine(&state, e1.clone());
+        set_engine(&state, e2.clone());
+        state.facade_hold_ms.store(50, std::sync::atomic::Ordering::Relaxed);
+        let addr = spawn_app(state.clone()).await;
+        let client = TestClient::new(addr);
+        let r = client
+            .post_json(
+                "/api/v1/ilink/apps",
+                Some(TEST_TOKEN),
+                json!({"name": "hermes", "account": "acct-1"}),
+            )
+            .await;
+        assert_eq!(r.status, 200);
+        let app_token = r.json()["token"].as_str().unwrap().to_string();
+        let r = client
+            .post_json(
+                "/api/v1/ilink/apps",
+                Some(TEST_TOKEN),
+                json!({"name": "nope-app", "account": "nope"}),
+            )
+            .await;
+        assert_eq!(r.status, 404, "unknown account binding rejected");
+
+        journal_append(&e1, "user-a", "from-acct-1", 1);
+        journal_append(&e2, "user-b", "from-acct-2", 2);
+
+        // The bound app sees acct-1's entry only (journal seqs are
+        // per-account, so distinguish by the sender).
+        let (s, v) = poll(addr, &app_token, None).await;
+        assert_eq!(s, 200);
+        let msgs = v["msgs"].as_array().cloned().unwrap_or_default();
+        assert_eq!(msgs.len(), 1, "bound app sees only its account: {v}");
+        assert_eq!(msgs[0]["from_user_id"], "user-a");
+
+        // The main token (no scope) → default account (acct-1) — same entry.
+        let (s, v) = poll(addr, TEST_TOKEN, None).await;
+        assert_eq!(s, 200);
+        let msgs = v["msgs"].as_array().cloned().unwrap_or_default();
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0]["from_user_id"], "user-a");
+
+        // Main token scoped by header → acct-2's journal.
+        let scoped: Vec<(String, String)> = bearer(TEST_TOKEN)
+            .into_iter()
+            .chain([("x-wechat-account".into(), "acct-2".into())])
+            .collect();
+        let resp = client
+            .send(axum::http::Method::POST, "/ilink/bot/getupdates", scoped, Some(Bytes::from("{}")))
+            .await;
+        assert_eq!(resp.status, 200);
+        let v = resp.json();
+        let msgs = v["msgs"].as_array().cloned().unwrap_or_default();
+        assert_eq!(msgs.len(), 1, "header scope picks acct-2: {v}");
+        assert_eq!(msgs[0]["from_user_id"], "user-b");
+
+        // Scoped to an unknown account → 404 in the facade envelope.
+        let scoped: Vec<(String, String)> = bearer(TEST_TOKEN)
+            .into_iter()
+            .chain([("x-wechat-account".into(), "nope".into())])
+            .collect();
+        let resp = client
+            .send(axum::http::Method::POST, "/ilink/bot/getupdates", scoped, Some(Bytes::from("{}")))
+            .await;
+        assert_eq!(resp.status, 404);
+        assert_eq!(resp.json()["ret"], -1);
         std::fs::remove_dir_all(dir).ok();
     }
 

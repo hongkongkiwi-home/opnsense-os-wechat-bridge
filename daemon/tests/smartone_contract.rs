@@ -150,6 +150,9 @@ async fn status_shape_is_frozen_and_logged_in() {
             "session_age_s",
             "last_poll_at",
             "last_error",
+            // §Phase 7 (additive, 2026-12-15): per-identity list; the
+            // top-level fields above stay = the default account.
+            "accounts",
         ],
     );
     assert_eq!(b["ok"], true);

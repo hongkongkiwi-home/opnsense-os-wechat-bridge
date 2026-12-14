@@ -31,6 +31,11 @@ pub struct FacadeApp {
     pub name: String,
     pub token: String,
     pub created_at: u64,
+    /// §Phase 7: the account this app is pinned to (None = every installed
+    /// account — the pre-multi-account behavior, unchanged for old entries
+    /// via the serde default).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
 }
 
 /// Why a create failed (mapped to HTTP in [`create`]).
@@ -77,7 +82,8 @@ impl AppStore {
     }
 
     /// Register an app: validate the name, mint a 32-hex token, persist.
-    pub fn create(&self, name: &str) -> Result<FacadeApp, CreateError> {
+    /// `account` pins the app to one installed identity (None = all).
+    pub fn create(&self, name: &str, account: Option<String>) -> Result<FacadeApp, CreateError> {
         if !valid_name(name) {
             return Err(CreateError::BadName);
         }
@@ -92,6 +98,7 @@ impl AppStore {
             name: name.to_string(),
             token,
             created_at: crate::store::unix_now(),
+            account,
         };
         apps.push(app.clone());
         self.persist(&apps).map_err(CreateError::Io)?;
@@ -141,18 +148,31 @@ impl AppStore {
     }
 }
 
-/// POST /api/v1/ilink/apps {"name": "hermes"} — mint facade credentials for
-/// the logged-in account. The token is returned exactly once.
+/// POST /api/v1/ilink/apps {"name": "hermes"[, "account": "<id>"]} — mint
+/// facade credentials. `account` pins the app to one installed identity;
+/// omitted = every installed account (pre-multi-account behavior). The
+/// token is returned exactly once.
 pub async fn create(State(state): State<SharedState>, Json(body): Json<serde_json::Value>) -> Response {
     let name = body
         .get("name")
         .and_then(serde_json::Value::as_str)
         .unwrap_or("")
         .trim();
+    let binding = body
+        .get("account")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(id) = binding {
+        let known = super::lock_or_recover(&state.accounts).contains_key(id);
+        if !known {
+            return err_resp(StatusCode::NOT_FOUND, format!("unknown account '{id}'"));
+        }
+    }
     let Some(engine) = state.engine() else {
         return err_resp(StatusCode::SERVICE_UNAVAILABLE, "not logged in");
     };
-    match state.apps.create(name) {
+    match state.apps.create(name, binding.map(str::to_owned)) {
         Ok(app) => {
             // Wildcard listen (0.0.0.0/::) is not a usable client address:
             // render the docs' <router> placeholder and hint at it.
@@ -197,7 +217,13 @@ pub async fn list(State(state): State<SharedState>) -> Response {
         .apps
         .list()
         .iter()
-        .map(|a| json!({"name": a.name, "created_at": a.created_at}))
+        .map(|a| {
+            json!({
+                "name": a.name,
+                "created_at": a.created_at,
+                "account": a.account,
+            })
+        })
         .collect();
     Json(json!({"ok": true, "apps": apps})).into_response()
 }
@@ -349,7 +375,7 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let store = AppStore::load(&dir);
-        let app = store.create("hermes").expect("create");
+        let app = store.create("hermes", None).expect("create");
         assert_eq!(app.token.len(), 32);
         assert_eq!(store.find_by_token(&app.token).as_deref(), Some("hermes"));
         assert_eq!(store.find_by_token("nope"), None);

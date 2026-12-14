@@ -293,8 +293,12 @@ mod tests {
         let path = media["path"].as_str().expect("media path");
         assert!(path.starts_with("/media/1-"));
 
-        // The file exists on disk, decrypted, and is served unauthenticated.
-        let file = dir.join("media").join(path.trim_start_matches("/media/"));
+        // The file exists on disk (under the account's namespaced dir),
+        // decrypted, and is served unauthenticated.
+        let file = engine
+            .data_dir
+            .join("media")
+            .join(path.trim_start_matches("/media/"));
         assert_eq!(std::fs::read(&file).expect("media file"), plain);
         let client = TestClient::new(addr);
         let r = client.get(path, None).await;

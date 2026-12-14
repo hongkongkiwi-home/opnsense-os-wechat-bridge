@@ -72,12 +72,12 @@ async fn run_tool(
 ) -> Result<(u16, Value), String> {
     match tool {
         "bridge_status" => Ok((200, status_payload(state))),
-        "list_contacts" => Ok((200, contacts_payload(state).map_err(status_msg)?)),
+        "list_contacts" => Ok((200, contacts_payload(state, None).map_err(status_msg)?)),
         "get_messages" => {
             let before_seq = args.get("before_seq").and_then(Value::as_u64);
             let after_seq = args.get("after_seq").and_then(Value::as_u64);
             let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(50) as usize;
-            let value = messages_payload(state, before_seq, after_seq, limit)
+            let value = messages_payload(state, None, before_seq, after_seq, limit)
                 .await
                 .map_err(status_msg)?;
             Ok((200, value))
@@ -87,7 +87,7 @@ async fn run_tool(
                 .get("id")
                 .and_then(Value::as_str)
                 .ok_or("id is required")?;
-            Ok((200, delivery_payload(state, id).map_err(status_msg)?))
+            Ok((200, delivery_payload(state, None, id).map_err(status_msg)?))
         }
         "send_text" => {
             let body = SendBody {
@@ -100,7 +100,7 @@ async fn run_tool(
                     .and_then(Value::as_bool)
                     .unwrap_or(true),
             };
-            Ok(collect(send_text_core(state, body).await).await)
+            Ok(collect(send_text_core(state, body, None).await).await)
         }
         "send_media" => {
             let kind = match args.get("kind").and_then(Value::as_str) {
@@ -127,7 +127,7 @@ async fn run_tool(
                     .and_then(Value::as_bool)
                     .unwrap_or(true),
             };
-            Ok(collect(send_media_core(state, kind, payload, None).await).await)
+            Ok(collect(send_media_core(state, kind, payload, None, None).await).await)
         }
         "send_typing" => {
             let resp = typing_core(
@@ -136,12 +136,13 @@ async fn run_tool(
                     to: arg_str(&args, "to")?,
                     state: opt_str(&args, "state"),
                 },
+                None,
             )
             .await;
             Ok(collect(resp).await)
         }
         "flush_pending" => {
-            let resp = pull_core(state, PullBody { to: arg_str(&args, "to")? }).await;
+            let resp = pull_core(state, PullBody { to: arg_str(&args, "to")? }, None).await;
             Ok(collect(resp).await)
         }
         "qr_login_start" => Ok(collect(qr_start_core(state).await).await),

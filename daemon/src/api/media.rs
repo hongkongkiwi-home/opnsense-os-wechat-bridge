@@ -38,46 +38,65 @@ pub async fn serve(State(state): State<SharedState>, Path(file): Path<String>) -
         )
             .into_response();
     }
-    let path = state.cfg.data_dir.join("media").join(&file);
-    // Belt and braces: the canonical path must stay inside the media dir
-    // (both sides canonicalized — temp dirs are often under symlinks).
-    let media_dir = state.cfg.data_dir.join("media");
-    let canonical_base = path
-        .parent()
-        .and_then(|p| {
-            // The file may not exist yet; canonicalize its directory chain.
-            p.canonicalize().ok().or_else(|| media_dir.canonicalize().ok())
+    // §Phase 7: media downloads live per account under
+    // `accounts/<id>/media/`; the legacy `<data_dir>/media` stays in the
+    // scan for pre-upgrade files. Deterministic order (default account
+    // first, then sorted ids) — names are seq-prefixed so cross-account
+    // collisions are a corner case, not a design assumption.
+    let mut roots: Vec<std::path::PathBuf> = Vec::new();
+    let default = state.default_account();
+    if let Some(d) = &default {
+        roots.push(crate::store::session::account_dir(&state.cfg.data_dir, d).join("media"));
+    }
+    let mut others: Vec<std::path::PathBuf> = state
+        .accounts_snapshot()
+        .into_iter()
+        .filter(|(id, _, _)| Some(id) != default.as_ref())
+        .map(|(id, _, _)| {
+            crate::store::session::account_dir(&state.cfg.data_dir, &id).join("media")
         })
-        .unwrap_or_else(|| media_dir.clone());
-    if !path
-        .canonicalize()
-        .map(|p| p.starts_with(&canonical_base))
-        .unwrap_or(false)
-    {
-        return (
-            StatusCode::NOT_FOUND,
-            Json(err_body("media file not found")),
-        )
-            .into_response();
+        .collect();
+    others.sort();
+    roots.extend(others);
+    roots.push(state.cfg.data_dir.join("media"));
+    for media_dir in &roots {
+        let path = media_dir.join(&file);
+        // Belt and braces: the canonical path must stay inside the media
+        // dir (both sides canonicalized — temp dirs are often under
+        // symlinks).
+        let canonical_base = path
+            .parent()
+            .and_then(|p| {
+                // The file may not exist yet; canonicalize its dir chain.
+                p.canonicalize().ok().or_else(|| media_dir.canonicalize().ok())
+            })
+            .unwrap_or_else(|| media_dir.clone());
+        if !path
+            .canonicalize()
+            .map(|p| p.starts_with(&canonical_base))
+            .unwrap_or(false)
+        {
+            continue;
+        }
+        if let Ok(bytes) = tokio::fs::read(&path).await {
+            return (
+                [
+                    (header::CONTENT_TYPE, content_type(&file)),
+                    // Never cached outside this origin and never MIME-sniffed
+                    // (user-generated content).
+                    (header::CACHE_CONTROL, "private, no-store"),
+                    (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+                ],
+                bytes,
+            )
+                .into_response();
+        }
     }
-    match tokio::fs::read(&path).await {
-        Ok(bytes) => (
-            [
-                (header::CONTENT_TYPE, content_type(&file)),
-                // Never cached outside this origin and never MIME-sniffed
-                // (user-generated content).
-                (header::CACHE_CONTROL, "private, no-store"),
-                (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
-            ],
-            bytes,
-        )
-            .into_response(),
-        Err(_) => (
-            StatusCode::NOT_FOUND,
-            Json(err_body("media file not found")),
-        )
-            .into_response(),
-    }
+    (
+        StatusCode::NOT_FOUND,
+        Json(err_body("media file not found")),
+    )
+        .into_response()
 }
 
 #[cfg(test)]

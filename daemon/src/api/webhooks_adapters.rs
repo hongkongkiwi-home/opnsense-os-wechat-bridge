@@ -302,7 +302,7 @@ async fn receive(state: &SharedState, schema: String, q: CompatQuery, bytes: axu
     p.text = text; // the converted payload IS the message body
     p.title = String::new(); // parser output already carries its own heading
     let source = format!("webhook:{}", if schema.is_empty() { "generic" } else { &schema });
-    compat_send(state, p, &source).await
+    compat_send(state, p, &source, None).await
 }
 
 fn err_unparseable() -> Response {

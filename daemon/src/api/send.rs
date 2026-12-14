@@ -169,14 +169,24 @@ pub(crate) fn map_send_response(resp: SendResponse) -> Response {
 }
 
 /// POST /api/v1/send — single target or comma list (multicast → results[]).
-pub async fn send(State(state): State<SharedState>, Json(body): Json<SendBody>) -> Response {
-    send_text_core(&state, body).await
+pub async fn send(
+    State(state): State<SharedState>,
+    scope: super::accounts::AccountScope,
+    Json(body): Json<SendBody>,
+) -> Response {
+    send_text_core(&state, body, scope.0.as_deref()).await
 }
 
-/// Send core (shared with the MCP `send_text` tool).
-pub(crate) async fn send_text_core(state: &SharedState, body: SendBody) -> Response {
-    let Some(engine) = state.engine() else {
-        return err_resp(StatusCode::SERVICE_UNAVAILABLE, "not logged in");
+/// Send core (shared with the MCP `send_text` tool, which passes no
+/// account → default account).
+pub(crate) async fn send_text_core(
+    state: &SharedState,
+    body: SendBody,
+    account: Option<&str>,
+) -> Response {
+    let engine = match state.engine_or_resp(account) {
+        Ok(e) => e,
+        Err(resp) => return resp,
     };
     if body.text.is_empty() {
         return err_resp(StatusCode::BAD_REQUEST, "text is required");
@@ -288,6 +298,7 @@ fn split_targets(raw: &str) -> Vec<String> {
 /// POST /api/v1/send/{image|video|file} — multipart OR JSON b64 body.
 pub async fn send_media(
     State(state): State<SharedState>,
+    scope: super::accounts::AccountScope,
     Path(kind): Path<String>,
     body: MediaBody,
 ) -> Response {
@@ -303,20 +314,22 @@ pub async fn send_media(
         Ok(p) => p,
         Err(resp) => return resp,
     };
-    send_media_core(&state, kind, payload, None).await
+    send_media_core(&state, kind, payload, None, scope.0.as_deref()).await
 }
 
-/// Media send core (shared with the MCP `send_media` tool). `voice` carries
-/// the yuuouu `/api/send_voice` extras when `kind` is `Voice`; canonical
-/// media routes never set it.
+/// Media send core (shared with the MCP `send_media` tool, which passes no
+/// account → default account). `voice` carries the yuuouu `/api/send_voice`
+/// extras when `kind` is `Voice`; canonical media routes never set it.
 pub(crate) async fn send_media_core(
     state: &SharedState,
     kind: MediaKind,
     payload: MediaPayload,
     voice: Option<super::super::engine::outbound::VoiceExtras>,
+    account: Option<&str>,
 ) -> Response {
-    let Some(engine) = state.engine() else {
-        return err_resp(StatusCode::SERVICE_UNAVAILABLE, "not logged in");
+    let engine = match state.engine_or_resp(account) {
+        Ok(e) => e,
+        Err(resp) => return resp,
     };
     let cap = match kind {
         MediaKind::Image => IMAGE_MAX_BYTES,
@@ -619,14 +632,24 @@ pub struct TypingBody {
 }
 
 /// POST /api/v1/typing — best-effort indicator (failures surface, no retry).
-pub async fn typing(State(state): State<SharedState>, Json(body): Json<TypingBody>) -> Response {
-    typing_core(&state, body).await
+pub async fn typing(
+    State(state): State<SharedState>,
+    scope: super::accounts::AccountScope,
+    Json(body): Json<TypingBody>,
+) -> Response {
+    typing_core(&state, body, scope.0.as_deref()).await
 }
 
-/// Typing core (shared with the MCP `send_typing` tool).
-pub(crate) async fn typing_core(state: &SharedState, body: TypingBody) -> Response {
-    let Some(engine) = state.engine() else {
-        return err_resp(StatusCode::SERVICE_UNAVAILABLE, "not logged in");
+/// Typing core (shared with the MCP `send_typing` tool, which passes no
+/// account → default account).
+pub(crate) async fn typing_core(
+    state: &SharedState,
+    body: TypingBody,
+    account: Option<&str>,
+) -> Response {
+    let engine = match state.engine_or_resp(account) {
+        Ok(e) => e,
+        Err(resp) => return resp,
     };
     let typing_state = match body.state.as_deref().unwrap_or("start") {
         "start" => TypingState::Start,
@@ -674,13 +697,18 @@ pub struct PullBody {
 /// POST /api/v1/pull — flush one contact's buffered queue now; every flushed
 /// message reports its per-entry delivery stage (§Delivery).
 /// Core shared with the MCP `flush_pending` tool.
-pub async fn pull(State(state): State<SharedState>, Json(body): Json<PullBody>) -> Response {
-    pull_core(&state, body).await
+pub async fn pull(
+    State(state): State<SharedState>,
+    scope: super::accounts::AccountScope,
+    Json(body): Json<PullBody>,
+) -> Response {
+    pull_core(&state, body, scope.0.as_deref()).await
 }
 
-pub(crate) async fn pull_core(state: &SharedState, body: PullBody) -> Response {
-    let Some(engine) = state.engine() else {
-        return err_resp(StatusCode::SERVICE_UNAVAILABLE, "not logged in");
+pub(crate) async fn pull_core(state: &SharedState, body: PullBody, account: Option<&str>) -> Response {
+    let engine = match state.engine_or_resp(account) {
+        Ok(e) => e,
+        Err(resp) => return resp,
     };
     let user_id = match engine.contacts.find_to(&body.to) {
         Ok(id) => id,

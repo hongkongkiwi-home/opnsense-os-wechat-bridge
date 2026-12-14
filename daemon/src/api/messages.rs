@@ -36,13 +36,12 @@ pub struct MessagesQuery {
 /// Core shared with the MCP `get_messages` tool.
 pub(crate) async fn messages_payload(
     state: &SharedState,
+    account: Option<&str>,
     before_seq: Option<u64>,
     after_seq: Option<u64>,
     limit_raw: usize,
 ) -> Result<Value, (StatusCode, String)> {
-    let Some(engine) = state.engine() else {
-        return Err((StatusCode::SERVICE_UNAVAILABLE, "not logged in".into()));
-    };
+    let engine = state.engine_for(account).map_err(engine_err)?;
     if before_seq.is_some() && after_seq.is_some() {
         return Err((
             StatusCode::BAD_REQUEST,
@@ -97,11 +96,22 @@ pub(crate) async fn messages_payload(
 
 pub async fn messages(
     State(state): State<SharedState>,
+    scope: super::accounts::AccountScope,
     Query(q): Query<MessagesQuery>,
 ) -> Response {
-    match messages_payload(&state, q.before_seq, q.after_seq, q.limit).await {
+    match messages_payload(&state, scope.0.as_deref(), q.before_seq, q.after_seq, q.limit).await {
         Ok(v) => Json(v).into_response(),
         Err((status, msg)) => err_resp(status, msg),
+    }
+}
+
+/// Account-unaware resolution for the `Err((status, msg))` payload fns:
+/// unknown account → 404, no session → the historical 503.
+pub(crate) fn engine_err(e: String) -> (StatusCode, String) {
+    if e.starts_with("unknown account") {
+        (StatusCode::NOT_FOUND, e)
+    } else {
+        (StatusCode::SERVICE_UNAVAILABLE, "not logged in".into())
     }
 }
 
@@ -133,10 +143,11 @@ fn entry_json(entry: &JournalEntry) -> Value {
 /// GET /api/v1/contacts — learned contacts + proactive-send readiness.
 /// `last_context_token` is intentionally NOT exposed.
 /// Core shared with the MCP `list_contacts` tool.
-pub(crate) fn contacts_payload(state: &SharedState) -> Result<Value, (StatusCode, String)> {
-    let Some(engine) = state.engine() else {
-        return Err((StatusCode::SERVICE_UNAVAILABLE, "not logged in".into()));
-    };
+pub(crate) fn contacts_payload(
+    state: &SharedState,
+    account: Option<&str>,
+) -> Result<Value, (StatusCode, String)> {
+    let engine = state.engine_for(account).map_err(engine_err)?;
     let list: Vec<Value> = engine
         .contacts
         .all()
@@ -149,8 +160,11 @@ pub(crate) fn contacts_payload(state: &SharedState) -> Result<Value, (StatusCode
     }))
 }
 
-pub async fn contacts(State(state): State<SharedState>) -> Response {
-    match contacts_payload(&state) {
+pub async fn contacts(
+    State(state): State<SharedState>,
+    scope: super::accounts::AccountScope,
+) -> Response {
+    match contacts_payload(&state, scope.0.as_deref()) {
         Ok(v) => Json(v).into_response(),
         Err((status, msg)) => err_resp(status, msg),
     }
@@ -176,11 +190,10 @@ fn contact_json(engine: &crate::engine::Engine, user_id: &str, c: &Contact) -> V
 /// Core shared with the MCP `get_delivery` tool.
 pub(crate) fn delivery_payload(
     state: &SharedState,
+    account: Option<&str>,
     id: &str,
 ) -> Result<Value, (StatusCode, String)> {
-    let Some(engine) = state.engine() else {
-        return Err((StatusCode::SERVICE_UNAVAILABLE, "not logged in".into()));
-    };
+    let engine = state.engine_for(account).map_err(engine_err)?;
     match engine.gate.stage_of(id) {
         Some(stage) => Ok(json!({
             "ok": true,
@@ -194,9 +207,10 @@ pub(crate) fn delivery_payload(
 
 pub async fn delivery(
     State(state): State<SharedState>,
+    scope: super::accounts::AccountScope,
     Query(q): Query<DeliveryQuery>,
 ) -> Response {
-    match delivery_payload(&state, &q.id) {
+    match delivery_payload(&state, scope.0.as_deref(), &q.id) {
         Ok(v) => Json(v).into_response(),
         Err((status, msg)) => err_resp(status, msg),
     }

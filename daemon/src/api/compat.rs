@@ -151,13 +151,18 @@ pub(crate) fn send_params(q: &CompatQuery, body: Option<&Value>) -> SendParams {
 }
 
 /// `GET /api/send` — the qinglong/ntfy GET style (`?text=…&title=…`).
-pub async fn send_get(State(state): State<SharedState>, Query(q): Query<CompatQuery>) -> Response {
-    compat_send(&state, send_params(&q, None), "compat").await
+pub async fn send_get(
+    State(state): State<SharedState>,
+    scope: super::accounts::AccountScope,
+    Query(q): Query<CompatQuery>,
+) -> Response {
+    compat_send(&state, send_params(&q, None), "compat", scope.0.as_deref()).await
 }
 
 /// `POST /api/send` — JSON body, query params as fallback.
 pub async fn send_post(
     State(state): State<SharedState>,
+    scope: super::accounts::AccountScope,
     Query(q): Query<CompatQuery>,
     bytes: axum::body::Bytes,
 ) -> Response {
@@ -165,7 +170,7 @@ pub async fn send_post(
         Ok(v) => v,
         Err(resp) => return resp,
     };
-    compat_send(&state, send_params(&q, body.as_ref()), "compat").await
+    compat_send(&state, send_params(&q, body.as_ref()), "compat", scope.0.as_deref()).await
 }
 
 /// yuuouu `_load_json`: invalid JSON is a 400 envelope; an empty body is
@@ -183,9 +188,16 @@ fn parse_body(bytes: &[u8]) -> Result<Option<Value>, Response> {
 /// 找不到联系人 error is exact), then the canonical engine send — buffering,
 /// idempotency and stage mapping stay the canonical path's (§Task 4.1).
 /// Multicast (comma list) → `{"ok": <any success>, "summary", "results"}`.
-pub(crate) async fn compat_send(state: &SharedState, p: SendParams, source: &str) -> Response {
-    let Some(engine) = state.engine() else {
-        return not_logged_in();
+pub(crate) async fn compat_send(
+    state: &SharedState,
+    p: SendParams,
+    source: &str,
+    account: Option<&str>,
+) -> Response {
+    let engine = match state.engine_for(account) {
+        Ok(e) => e,
+        Err(e) if e.starts_with("unknown account") => return err_resp(StatusCode::NOT_FOUND, e),
+        Err(_) => return not_logged_in(),
     };
     let text = compose_title_text(&p.title, &p.text);
     let targets: Vec<String> = p
@@ -286,12 +298,17 @@ fn not_logged_in() -> Response {
 
 /// `GET|POST /api/push` — title + `text|content`, the qinglong/ntfy/bark
 /// quick-push shape (`handle_push_get`/`handle_push_post`).
-pub async fn push_get(State(state): State<SharedState>, Query(q): Query<CompatQuery>) -> Response {
-    compat_push(&state, send_params(&q, None)).await
+pub async fn push_get(
+    State(state): State<SharedState>,
+    scope: super::accounts::AccountScope,
+    Query(q): Query<CompatQuery>,
+) -> Response {
+    compat_push(&state, send_params(&q, None), scope.0.as_deref()).await
 }
 
 pub async fn push_post(
     State(state): State<SharedState>,
+    scope: super::accounts::AccountScope,
     Query(q): Query<CompatQuery>,
     bytes: axum::body::Bytes,
 ) -> Response {
@@ -299,10 +316,10 @@ pub async fn push_post(
         Ok(v) => v,
         Err(resp) => return resp,
     };
-    compat_push(&state, send_params(&q, body.as_ref())).await
+    compat_push(&state, send_params(&q, body.as_ref()), scope.0.as_deref()).await
 }
 
-async fn compat_push(state: &SharedState, p: SendParams) -> Response {
+async fn compat_push(state: &SharedState, p: SendParams, account: Option<&str>) -> Response {
     let composed = compose_title_text(&p.title, &p.text);
     if p.to.is_empty() || composed.is_empty() {
         return err_resp(
@@ -318,6 +335,7 @@ async fn compat_push(state: &SharedState, p: SendParams) -> Response {
             ..p
         },
         "compat_push",
+        account,
     )
     .await
 }
@@ -326,29 +344,32 @@ async fn compat_push(state: &SharedState, p: SendParams) -> Response {
 /// raw body + `?to=`; 100 B – 10 MiB (`handle_send_image`).
 pub async fn send_image(
     State(state): State<SharedState>,
+    scope: super::accounts::AccountScope,
     Query(q): Query<CompatQuery>,
     req: Request,
 ) -> Response {
-    compat_media(&state, MediaKind::Image, q, req, IMAGE_MIN_BYTES).await
+    compat_media(&state, MediaKind::Image, q, req, IMAGE_MIN_BYTES, scope.0.as_deref()).await
 }
 
 /// `POST /api/send_video` — same body styles, ≤50 MiB (`handle_send_video`).
 pub async fn send_video(
     State(state): State<SharedState>,
+    scope: super::accounts::AccountScope,
     Query(q): Query<CompatQuery>,
     req: Request,
 ) -> Response {
-    compat_media(&state, MediaKind::Video, q, req, VIDEO_MIN_BYTES).await
+    compat_media(&state, MediaKind::Video, q, req, VIDEO_MIN_BYTES, scope.0.as_deref()).await
 }
 
 /// `POST /api/send_file` — multipart `file` | JSON b64 | raw body +
 /// `?file_name=`; ≤50 MiB (`handle_send_file`).
 pub async fn send_file(
     State(state): State<SharedState>,
+    scope: super::accounts::AccountScope,
     Query(q): Query<CompatQuery>,
     req: Request,
 ) -> Response {
-    compat_media(&state, MediaKind::File, q, req, FILE_MIN_BYTES).await
+    compat_media(&state, MediaKind::File, q, req, FILE_MIN_BYTES, scope.0.as_deref()).await
 }
 
 /// `POST /api/send_voice` — yuuouu parity (`handle_send_voice`,
@@ -359,10 +380,15 @@ pub async fn send_file(
 /// report the drop) — the route exists for client parity, like yuuouu's.
 pub async fn send_voice(
     State(state): State<SharedState>,
+    scope: super::accounts::AccountScope,
     Query(q): Query<CompatQuery>,
     req: Request,
 ) -> Response {
-    if state.engine().is_none() {
+    // Early 401 gate (yuuouu parity) — but an explicitly-unknown account
+    // falls through to the core's 404.
+    if let Err(e) = state.engine_for(scope.0.as_deref())
+        && !e.starts_with("unknown account")
+    {
         return not_logged_in();
     }
     let content_type = req
@@ -471,6 +497,7 @@ pub async fn send_voice(
             playtime_ms,
             text: std::mem::take(&mut voice_text),
         }),
+        scope.0.as_deref(),
     )
     .await
 }
@@ -483,6 +510,7 @@ pub async fn send_voice(
 /// `native_reference:false, fallback:"text_quote"`. Same here.
 pub async fn send_reference(
     State(state): State<SharedState>,
+    scope: super::accounts::AccountScope,
     Query(q): Query<CompatQuery>,
     req: Request,
 ) -> Response {
@@ -545,7 +573,7 @@ pub async fn send_reference(
     params.to = to;
     params.title = String::new();
     params.text = reference_fallback_text(&text, &ref_text, &ref_title);
-    let resp = compat_send(&state, params, "reference").await;
+    let resp = compat_send(&state, params, "reference", scope.0.as_deref()).await;
     rewrite_json_body(resp, |v| {
         v["native_reference"] = json!(false);
         v["fallback"] = json!("text_quote");
@@ -602,8 +630,13 @@ async fn compat_media(
     q: CompatQuery,
     req: Request,
     min_bytes: usize,
+    account: Option<&str>,
 ) -> Response {
-    if state.engine().is_none() {
+    // Early 401 gate (yuuouu parity) — an explicitly-unknown account falls
+    // through to the core's 404.
+    if let Err(e) = state.engine_for(account)
+        && !e.starts_with("unknown account")
+    {
         return not_logged_in();
     }
     let content_type = req
@@ -672,7 +705,7 @@ async fn compat_media(
             "to is required (this bridge does not track a default contact)",
         );
     }
-    send_media_core(state, kind, payload, None).await
+    send_media_core(state, kind, payload, None, account).await
 }
 
 /// `GET /api/delivery?message_id=` — yuuouu parity
@@ -683,10 +716,13 @@ async fn compat_media(
 /// integrations parse one fixed shape.
 pub async fn delivery_compat(
     State(state): State<SharedState>,
+    scope: super::accounts::AccountScope,
     Query(q): Query<DeliveryCompatQuery>,
 ) -> Response {
-    let Some(engine) = state.engine() else {
-        return err_resp(StatusCode::SERVICE_UNAVAILABLE, "not logged in");
+    let engine = match state.engine_for(scope.0.as_deref()) {
+        Ok(e) => e,
+        Err(e) if e.starts_with("unknown account") => return err_resp(StatusCode::NOT_FOUND, e),
+        Err(_) => return err_resp(StatusCode::SERVICE_UNAVAILABLE, "not logged in"),
     };
     let stage = engine
         .gate
@@ -714,6 +750,7 @@ pub struct DeliveryCompatQuery {
 /// `POST /api/typing` — `{to}` (state defaults to start; yuuouu has no stop).
 pub async fn typing(
     State(state): State<SharedState>,
+    scope: super::accounts::AccountScope,
     Query(q): Query<CompatQuery>,
     bytes: axum::body::Bytes,
 ) -> Response {
@@ -728,7 +765,8 @@ pub async fn typing(
         .map(str::to_string)
         .or(q.to)
         .unwrap_or_default();
-    super::send::typing_core(&state, super::send::TypingBody { to, state: None }).await
+    super::send::typing_core(&state, super::send::TypingBody { to, state: None }, scope.0.as_deref())
+        .await
 }
 
 /// `GET /api/contacts` — the yuuouu receive-target cache shape: `contacts`
@@ -736,9 +774,15 @@ pub async fn typing(
 /// freshness hint truncated to 20 chars + "..." (never the full token),
 /// `delivery_states` the per-contact outbound state. `all=1` aggregates
 /// accounts upstream — one account here, same shape.
-pub async fn contacts(State(state): State<SharedState>, Query(_q): Query<CompatQuery>) -> Response {
-    let Some(engine) = state.engine() else {
-        return not_logged_in();
+pub async fn contacts(
+    State(state): State<SharedState>,
+    scope: super::accounts::AccountScope,
+    Query(_q): Query<CompatQuery>,
+) -> Response {
+    let engine = match state.engine_for(scope.0.as_deref()) {
+        Ok(e) => e,
+        Err(e) if e.starts_with("unknown account") => return err_resp(StatusCode::NOT_FOUND, e),
+        Err(_) => return not_logged_in(),
     };
     let mut names = serde_json::Map::new();
     let mut context_tokens = serde_json::Map::new();
@@ -772,8 +816,12 @@ pub async fn contacts(State(state): State<SharedState>, Query(_q): Query<CompatQ
 /// `GET /api/status` — UNAUTHENTICATED (the one compat exception; yuuouu
 /// `handle_status` never checks the token). Field names are yuuouu's
 /// `get_runtime_status` + version.
-pub async fn status(State(state): State<SharedState>) -> Response {
-    let engine = state.engine();
+pub async fn status(
+    State(state): State<SharedState>,
+    scope: super::accounts::AccountScope,
+) -> Response {
+    let account = scope.0.as_deref();
+    let engine = state.engine_for(account).ok();
     let logged_in = engine.is_some();
     let (bot_id, contacts_count, pending_total, buffering_users) = match &engine {
         Some(e) => (
@@ -795,7 +843,7 @@ pub async fn status(State(state): State<SharedState>) -> Response {
         "bot_id": bot_id,
         "contacts_count": contacts_count,
         "contacts_total": contacts_count,
-        "poll_running": state.poll_running(),
+        "poll_running": state.poll_running_for(account),
         "pending_total": pending_total,
         "buffering_users": buffering_users,
         "version": env!("CARGO_PKG_VERSION"),
@@ -808,10 +856,19 @@ pub async fn status(State(state): State<SharedState>) -> Response {
 /// every 15 s; no `id:`/`event:` lines and NO journal replay (yuuouu has no
 /// replay either — pull consumers use `/api/v1/messages?after_seq=`).
 /// Token required (same as yuuouu `handle_events`).
-pub async fn events(State(state): State<SharedState>) -> Response {
+pub async fn events(
+    State(state): State<SharedState>,
+    scope: super::accounts::AccountScope,
+) -> Response {
+    let account = scope.0.clone();
     let rx = state.sse.subscribe();
     let stream = tokio_stream::wrappers::BroadcastStream::new(rx)
         .filter_map(|res| async move { res.ok() })
+        .filter(move |ev: &super::sse::StoredEvent| {
+            futures_util::future::ready(
+                account.as_deref().is_none_or(|a| ev.account_id == a),
+            )
+        })
         .map(|ev| {
             Ok::<_, Infallible>(SseEvent::default().data(
                 json!({"event": ev.name, "data": ev.data}).to_string(),
@@ -826,27 +883,34 @@ pub async fn events(State(state): State<SharedState>) -> Response {
         .into_response()
 }
 
-/// `GET|POST /api/accounts` — the single-account list shape.
+/// `GET|POST /api/accounts` — the yuuouu list shape, one entry per
+/// installed identity (§Phase 7).
 pub async fn accounts(State(state): State<SharedState>) -> Response {
-    let engine = state.engine();
-    let accounts: Vec<Value> = match &engine {
-        Some(e) => vec![json!({
-            "bot_id": e.session.ilink_bot_id,
-            "logged_in": true,
-            "is_default": 1,
-            "contacts_count": e.contacts.count(),
-            "contacts_total": e.contacts.count(),
-            "poll_running": state.poll_running(),
-            "data_dir": state.cfg.data_dir.display().to_string(),
-        })],
-        None => vec![],
-    };
+    let accounts: Vec<Value> = state
+        .accounts_snapshot()
+        .into_iter()
+        .map(|(id, e, is_default)| {
+            json!({
+                "bot_id": e.session.ilink_bot_id,
+                "account_id": id,
+                "logged_in": true,
+                "is_default": if is_default { 1 } else { 0 },
+                "contacts_count": e.contacts.count(),
+                "contacts_total": e.contacts.count(),
+                "poll_running": state.poll_running_for(Some(&e.account_id)),
+                "data_dir": crate::store::session::account_dir(
+                    &state.cfg.data_dir, &id,
+                ).display().to_string(),
+            })
+        })
+        .collect();
+    let default_bot_id = state
+        .engine()
+        .map(|e| e.session.ilink_bot_id.clone())
+        .unwrap_or_default();
     Json(json!({
         "accounts": accounts,
-        "default_bot_id": engine
-            .as_ref()
-            .map(|e| e.session.ilink_bot_id.clone())
-            .unwrap_or_default(),
+        "default_bot_id": default_bot_id,
     }))
     .into_response()
 }

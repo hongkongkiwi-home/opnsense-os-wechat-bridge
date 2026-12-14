@@ -4,6 +4,7 @@
 //! handle, drive its public methods and map [`crate::engine::outbound::SendResponse`]
 //! values onto HTTP in one place (`api::send`) so engine evolution stays local.
 
+pub mod accounts;
 pub mod auth;
 pub mod apps;
 pub mod compat;
@@ -137,6 +138,22 @@ impl AppState {
             .get(&key)
             .map(|slot| slot.engine.clone())
             .ok_or_else(|| format!("unknown account '{key}'"))
+    }
+
+    /// [`Self::engine_for`] with the error already shaped as a Response
+    /// (404 for unknown accounts, the historical 503 "not logged in" for
+    /// the no-session case).
+    pub(crate) fn engine_or_resp(
+        &self,
+        account_id: Option<&str>,
+    ) -> Result<Arc<Engine>, Response> {
+        self.engine_for(account_id).map_err(|e| {
+            if e.starts_with("unknown account") {
+                err_resp(StatusCode::NOT_FOUND, e)
+            } else {
+                err_resp(StatusCode::SERVICE_UNAVAILABLE, "not logged in")
+            }
+        })
     }
 
     /// The default account id, when any account is installed.
@@ -286,6 +303,9 @@ pub(crate) fn err_resp(status: StatusCode, error: impl std::fmt::Display) -> Res
 pub fn router(state: SharedState) -> Router {
     let api = Router::new()
         .route("/status", get(status::status))
+        .route("/accounts", get(accounts::list).post(accounts::start_login))
+        .route("/accounts/default", post(accounts::set_default))
+        .route("/accounts/{id}", delete(accounts::remove))
         .route("/qr/start", post(qr::start))
         .route("/qr/realname", get(qr::realname_status).post(qr::realname_start))
         .route("/qr/status", get(qr::status))
@@ -365,7 +385,7 @@ async fn healthz() -> Response {
 #[cfg(test)]
 mod tests {
     use super::testutil::{self, spawn_app, test_state, TestClient, TEST_TOKEN};
-    use serde_json::Value;
+    use serde_json::{json, Value};
 
     /// Auth is the outermost `/api/v1` layer: a passing token reaches the
     /// (not yet existing) route and yields 404; a failing token yields the
@@ -568,6 +588,87 @@ mod tests {
         assert!(state.engine().is_none(), "no accounts → engine() is None");
         state.stop_all();
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    // ── §Phase 7 task 7.2: accounts API + request scoping ───────────────
+
+    #[tokio::test]
+    async fn accounts_api_lists_scopes_and_switches_default() {
+        let (state, dir, _fake) = test_state("");
+        let e1 = testutil::build_engine(&state, "acct-1");
+        let e2 = testutil::build_engine(&state, "acct-2");
+        testutil::set_engine(&state, e1.clone());
+        testutil::set_engine(&state, e2);
+        // Only acct-1 learns a contact — the two engines have separate
+        // store dirs, so scoping is observable through /api/v1/contacts.
+        e1.contacts
+            .on_inbound("user-1", Some("Alice"), None, Some("ctx"))
+            .expect("seed contact");
+        let addr = spawn_app(state.clone()).await;
+        let client = TestClient::new(addr);
+
+        // list: both identities, default flagged on the first
+        let r = client.get("/api/v1/accounts", Some(TEST_TOKEN)).await;
+        assert_eq!(r.status, 200);
+        let b = r.json();
+        assert_eq!(b["accounts"].as_array().map(Vec::len), Some(2));
+        assert_eq!(b["default"], "acct-1");
+
+        // query-param scoping picks the engine
+        let r = client
+            .get("/api/v1/contacts?account_id=acct-1", Some(TEST_TOKEN))
+            .await;
+        assert_eq!(r.status, 200);
+        assert_eq!(r.json()["contacts"].as_array().map(Vec::len), Some(1));
+        let r = client
+            .get("/api/v1/contacts?account_id=acct-2", Some(TEST_TOKEN))
+            .await;
+        assert_eq!(r.json()["contacts"].as_array().map(Vec::len), Some(0));
+
+        // header scoping is the alias
+        let mut headers = testutil::auth_headers(Some(TEST_TOKEN));
+        headers.push(("x-wechat-account".into(), "acct-1".into()));
+        let r = client.send(axum::http::Method::GET, "/api/v1/contacts", headers, None).await;
+        assert_eq!(r.json()["contacts"].as_array().map(Vec::len), Some(1));
+
+        // unknown account → 404, never another account's data
+        let r = client
+            .get("/api/v1/contacts?account_id=nope", Some(TEST_TOKEN))
+            .await;
+        assert_eq!(r.status, 404);
+        let r = client
+            .post_json("/api/v1/send?account_id=nope", Some(TEST_TOKEN), json!({"to":"u","text":"x"}))
+            .await;
+        assert_eq!(r.status, 404);
+
+        // switch the default: unscoped requests land on acct-2 now
+        let r = client
+            .post_json(
+                "/api/v1/accounts/default",
+                Some(TEST_TOKEN),
+                json!({"account_id": "acct-2"}),
+            )
+            .await;
+        assert_eq!(r.status, 200);
+        let r = client.get("/api/v1/contacts", Some(TEST_TOKEN)).await;
+        assert_eq!(r.json()["contacts"].as_array().map(Vec::len), Some(0));
+        let r = client
+            .post_json("/api/v1/accounts/default", Some(TEST_TOKEN), json!({"account_id":"nope"}))
+            .await;
+        assert_eq!(r.status, 404);
+
+        // remove: default falls back to the survivor; purge drops the dir
+        let r = client
+            .send(axum::http::Method::DELETE, "/api/v1/accounts/acct-2?purge=true", testutil::auth_headers(Some(TEST_TOKEN)), None)
+            .await;
+        assert_eq!(r.status, 200);
+        assert_eq!(state.default_account().as_deref(), Some("acct-1"));
+        assert!(!dir.join("accounts/acct-2").exists(), "purged");
+        let r = client
+            .send(axum::http::Method::DELETE, "/api/v1/accounts/nope", testutil::auth_headers(Some(TEST_TOKEN)), None)
+            .await;
+        assert_eq!(r.status, 404);
+        std::fs::remove_dir_all(dir).ok();
     }
 }
 

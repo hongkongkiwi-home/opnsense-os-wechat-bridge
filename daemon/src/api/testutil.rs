@@ -155,14 +155,15 @@ pub fn fast_engine_opts() -> crate::engine::EngineOptions {
 }
 
 /// Build an engine from the state's transport/webhook (stores under the
-/// test data dir).
+/// account's namespaced dir, §Phase 7).
 pub fn build_engine(
     state: &SharedState,
     account: &str,
 ) -> Arc<crate::engine::Engine> {
     let session = test_session(account);
+    let dir = crate::store::session::account_dir(&state.cfg.data_dir, account);
     crate::engine::Engine::new(
-        &state.cfg.data_dir,
+        &dir,
         &session,
         fast_engine_opts(),
         state.transport.clone(),

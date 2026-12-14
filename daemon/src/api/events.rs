@@ -33,6 +33,7 @@ pub struct EventsQuery {
 
 pub async fn events(
     State(state): State<SharedState>,
+    scope: super::accounts::AccountScope,
     Query(q): Query<EventsQuery>,
     headers: HeaderMap,
 ) -> Response {
@@ -46,13 +47,21 @@ pub async fn events(
     // Subscribe BEFORE replaying so nothing is missed; the overlap window
     // (events between subscribe and the ring snapshot) is deduped: live
     // journal events with `id <= last` were already replayed, live-only
-    // events (no id) always pass.
+    // events (no id) always pass. Replay is account-scoped (§Phase 7:
+    // per-account id spaces); when the request names an account, the live
+    // stream narrows to it too.
     let rx = state.sse.subscribe();
-    let replay = state.sse.replay(last_event_id, None);
+    let account = scope.0.clone();
+    let replay = state.sse.replay(last_event_id, account.as_deref());
     let last = last_event_id;
     let live = BroadcastStream::new(rx)
         .filter_map(|res| async move { res.ok() })
-        .filter(move |ev: &StoredEvent| futures_util::future::ready(live_passes(ev, last)));
+        .filter(move |ev: &StoredEvent| {
+            futures_util::future::ready(
+                live_passes(ev, last)
+                    && account.as_deref().is_none_or(|a| ev.account_id == a),
+            )
+        });
     let stream = futures_util::stream::iter(replay.into_iter().map(to_sse_event))
         .chain(live.map(to_sse_event));
     Sse::new(stream)
