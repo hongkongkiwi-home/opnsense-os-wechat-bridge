@@ -5,7 +5,10 @@
 //! stateless mode:
 //!
 //! - `POST /mcp` with a single JSON-RPC message → one `application/json`
-//!   response (batches were removed from the spec and are rejected).
+//!   response (batches were removed from the spec and are rejected). The
+//!   body is capped at the same worst-case `send_media` payload the REST
+//!   b64 path accepts (`api::send::B64_BODY_MAX_BYTES`); oversized requests
+//!   get a JSON-RPC error envelope, not a bare 413.
 //! - Notifications (messages without an id) → `202 Accepted`, no body.
 //! - `GET /mcp` → `405` (no server-initiated SSE stream; agents poll
 //!   `get_messages` instead). Same for `DELETE` (no sessions to end).
@@ -22,6 +25,7 @@
 //! and merge this router into the API router — the CIDR check reads the
 //! peer address from `ConnectInfo`.
 
+pub mod context;
 pub mod perm;
 pub mod tools;
 
@@ -132,10 +136,11 @@ fn ct_eq(a: &str, b: &str) -> bool {
 }
 
 /// Bearer token from `Authorization`, `X-Api-Token` or `?token=` — the same
-/// three locations the REST API accepts.
+/// three locations and the same case-insensitive `bearer ` prefix the REST
+/// API accepts (shared helper; constant-time compare unchanged).
 fn supplied_token(headers: &HeaderMap, query: Option<&str>) -> Option<String> {
     if let Some(v) = headers.get("authorization").and_then(|v| v.to_str().ok())
-        && let Some(token) = v.strip_prefix("Bearer ").or_else(|| v.strip_prefix("bearer "))
+        && let Some(token) = crate::api::auth::bearer_token(v)
     {
         return Some(token.trim().to_string());
     }
@@ -314,12 +319,26 @@ fn route_message<C: McpContext>(state: &McpState<C>, msg: &Value) -> Action {
     }
 }
 
+/// JSON-RPC-shaped 413: `INVALID_REQUEST` (-32600) — the request object
+/// itself is oversized; `PARSE_ERROR` stays reserved for malformed JSON.
+fn body_too_large(limit: usize) -> Response {
+    (
+        StatusCode::PAYLOAD_TOO_LARGE,
+        Json(error_response(
+            Value::Null,
+            INVALID_REQUEST,
+            &format!("request body exceeds the {} MiB limit", limit / (1024 * 1024)),
+        )),
+    )
+        .into_response()
+}
+
 async fn handle_post<C: McpContext>(
     State(state): State<McpState<C>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     RawQuery(query): RawQuery,
-    body: axum::body::Bytes,
+    body: axum::body::Body,
 ) -> Response {
     // Auth first: CIDR, then token.
     if !cidr_ok(&state.cidrs, peer.ip()) {
@@ -337,6 +356,26 @@ async fn handle_post<C: McpContext>(
             return resp;
         }
     }
+
+    // Body cap, shared with the REST b64 media path
+    // (crate::api::send::B64_BODY_MAX_BYTES: 100 MiB media + base64
+    // expansion + JSON overhead — axum's 2 MB default would reject any
+    // real media send). Enforced here instead of a DefaultBodyLimit layer:
+    // a layer rejects inside the body extractor with a plain-text 413, so
+    // the handler does the check to keep the error JSON-RPC shaped.
+    let limit = crate::api::send::B64_BODY_MAX_BYTES;
+    if headers
+        .get(http::header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<usize>().ok())
+        .is_some_and(|len| len > limit)
+    {
+        return body_too_large(limit);
+    }
+    let body = match axum::body::to_bytes(body, limit).await {
+        Ok(b) => b,
+        Err(_) => return body_too_large(limit),
+    };
 
     let msg: Value = match serde_json::from_slice(&body) {
         Ok(v) => v,
@@ -490,6 +529,56 @@ mod tests {
             "params": v
         })
         .to_string()
+    }
+
+    #[tokio::test]
+    async fn send_media_b64_within_body_limit_succeeds() {
+        use base64::Engine as _;
+        // 12 MiB of base64 (9 MiB binary): far above axum's 2 MB default
+        // body limit, well inside the shared 100 MiB + b64 cap. The mock
+        // context proves the happy path runs.
+        let b64 = base64::engine::general_purpose::STANDARD.encode(vec![0u8; 9 * 1024 * 1024]);
+        let msg = json!({
+            "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+            "params": {"name": "send_media", "arguments": {
+                "kind": "image", "to": "user-1", "data_b64": b64
+            }}
+        })
+        .to_string();
+        let resp = post_authorized(&full_state(), &msg).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = body_value(resp).await;
+        assert_eq!(body["result"]["isError"], false);
+        assert_eq!(body["result"]["content"][0]["text"].as_str().map(|t| t.contains("send_media")), Some(true));
+    }
+
+    #[tokio::test]
+    async fn oversized_body_content_length_gets_jsonrpc_envelope() {
+        // Content-Length over the shared cap → JSON-RPC error envelope
+        // (413, INVALID_REQUEST), not axum's plain-text 413.
+        let limit = crate::api::send::B64_BODY_MAX_BYTES;
+        let resp = post_json(
+            &full_state(),
+            &[
+                ("authorization", &format!("Bearer {TOKEN}")),
+                ("content-length", &(limit + 1).to_string()),
+            ],
+            None,
+            &initialize_msg(None),
+            None,
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        let body = body_value(resp).await;
+        assert_eq!(body["error"]["code"], -32600);
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("limit"),
+            "{}",
+            body
+        );
     }
 
     #[tokio::test]
@@ -743,10 +832,18 @@ mod tests {
         let mut headers = HeaderMap::new();
         headers.insert("authorization", "Bearer abc".parse().unwrap());
         assert_eq!(supplied_token(&headers, None).as_deref(), Some("abc"));
+        // Case-insensitive scheme (unified with the REST gate).
+        headers.remove("authorization");
+        headers.insert("authorization", "bearer abc".parse().unwrap());
+        assert_eq!(supplied_token(&headers, None).as_deref(), Some("abc"));
+        headers.insert("authorization", "BEARER abc".parse().unwrap());
+        assert_eq!(supplied_token(&headers, None).as_deref(), Some("abc"));
         headers.remove("authorization");
         headers.insert("x-api-token", " xyz ".parse().unwrap());
         assert_eq!(supplied_token(&headers, None).as_deref(), Some("xyz"));
         assert_eq!(supplied_token(&HeaderMap::new(), Some("a=1&token=q7")).as_deref(), Some("q7"));
+        // A bare flag before token= must not abort the query scan.
+        assert_eq!(supplied_token(&HeaderMap::new(), Some("flag&token=q7")).as_deref(), Some("q7"));
         assert_eq!(supplied_token(&HeaderMap::new(), Some("a=1")), None);
     }
 

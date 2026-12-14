@@ -1,0 +1,222 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>WeChat Bridge</title>
+<style>
+  :root { --fg:#1a1a1a; --muted:#667; --line:#dde; --accent:#0a7d43; --bad:#b3261e; }
+  * { box-sizing:border-box; }
+  body { font:14px/1.5 system-ui, sans-serif; color:var(--fg); margin:0 auto; max-width:720px; padding:16px; }
+  h1 { font-size:18px; margin:0 0 12px; }
+  section { border:1px solid var(--line); border-radius:8px; padding:12px; margin-bottom:12px; }
+  h2 { font-size:14px; margin:0 0 8px; color:var(--muted); text-transform:uppercase; letter-spacing:.04em; }
+  input { font:inherit; padding:6px 8px; border:1px solid var(--line); border-radius:6px; }
+  button { font:inherit; padding:6px 12px; border:0; border-radius:6px; background:var(--accent); color:#fff; cursor:pointer; }
+  button.secondary { background:#888; }
+  button:disabled { opacity:.5; cursor:default; }
+  .row { display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin:6px 0; }
+  .kv { display:grid; grid-template-columns:160px 1fr; gap:2px 8px; }
+  .kv b { color:var(--muted); font-weight:500; }
+  #qr svg { width:220px; height:220px; }
+  #events { max-height:220px; overflow:auto; font:12px/1.6 ui-monospace,monospace; }
+  .evt { border-bottom:1px solid var(--line); padding:2px 0; white-space:pre-wrap; }
+  .ok { color:var(--accent); } .warn { color:#a15c00; } .err { color:var(--bad); }
+  #msg { min-height:18px; margin:6px 0; }
+</style>
+</head>
+<body>
+<h1>WeChat Bridge</h1>
+
+<section id="login-box">
+  <h2>API token</h2>
+  <div class="row">
+    <input id="token" type="password" placeholder="API token (data_dir/api-token)" style="flex:1">
+    <button id="save-token">Save</button>
+  </div>
+  <div id="msg"></div>
+</section>
+
+<section id="status-box" hidden>
+  <h2>Status</h2>
+  <div class="kv" id="status-kv"></div>
+  <div class="row">
+    <button id="logout" class="secondary">Log out</button>
+  </div>
+</section>
+
+<section id="qr-box" hidden>
+  <h2>QR login</h2>
+  <div class="row">
+    <button id="qr-start">Start login</button>
+    <span id="qr-status"></span>
+  </div>
+  <div class="row">
+    <div id="qr"></div>
+    <div>
+      <div class="row">
+        <input id="pin" placeholder="Verify code" size="8" style="display:none">
+        <button id="qr-verify" style="display:none">Submit code</button>
+      </div>
+      <p>WeChat → scan → confirm. A verification code prompt appears when
+      iLink asks for one (need_verifycode).</p>
+    </div>
+  </div>
+</section>
+
+<section>
+  <h2>Send test message</h2>
+  <div class="row">
+    <input id="send-to" placeholder="to (user id or name)" style="flex:1">
+    <input id="send-text" placeholder="text" style="flex:2">
+    <button id="send">Send</button>
+  </div>
+</section>
+
+<section>
+  <h2>Recent events</h2>
+  <div id="events"></div>
+</section>
+
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+const api = (path, opts = {}) => {
+  const t = localStorage.getItem("wb-token") || "";
+  const headers = Object.assign({ "content-type": "application/json" }, opts.headers || {});
+  if (t) headers["authorization"] = "Bearer " + t;
+  return fetch(path, Object.assign({}, opts, { headers }));
+};
+const j = (r) => r.json().catch(() => ({}));
+const say = (text, cls) => {
+  // textContent (never markup): bot/contact text arrives untrusted.
+  const span = document.createElement("span");
+  if (cls) span.className = cls;
+  span.textContent = text;
+  $("msg").replaceChildren(span);
+};
+const esc = (s) => String(s == null ? "" : s).replace(/[&<>"]/g, (c) =>
+  ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+
+let pollTimer = null, qrTimer = null, es = null, currentLoginId = null;
+
+async function refreshStatus() {
+  const r = await api("/api/v1/status");
+  const b = await j(r);
+  if (r.status !== 200 || b.ok === false) {
+    if (r.status === 401) { $("status-box").hidden = true; $("login-box").hidden = false; }
+    return;
+  }
+  $("status-box").hidden = false;
+  $("qr-box").hidden = !b.logged_in;
+  const rows = [
+    ["logged in", b.logged_in ? "yes" : "no"],
+    ["account", b.account_id],
+    ["poll running", b.poll_running ? "yes" : "no"],
+    ["contacts", b.contacts],
+    ["pending", b.pending_total],
+    ["last poll", b.last_poll_at ? new Date(b.last_poll_at * 1000).toLocaleTimeString() : "never"],
+    ["uptime", b.uptime_s + "s"],
+    ["version", b.version],
+  ];
+  if (b.session_age_s != null) rows.push(["session age", b.session_age_s + "s"]);
+  if (b.last_error) rows.push(["last error", `<span class="err">${esc(b.last_error)}</span>`]);
+  $("status-kv").innerHTML = rows.map(([k, v]) => `<b>${k}</b><span>${esc(v)}</span>`).join("");
+}
+
+function startEvents() {
+  if (es) es.close();
+  const t = localStorage.getItem("wb-token") || "";
+  es = new EventSource("/api/v1/events?token=" + encodeURIComponent(t));
+  es.onmessage = (e) => addEvent("(message)", e.data);
+  ["message.received", "message.sent", "login", "logout", "session.expired",
+   "delivery.buffered", "delivery.flushed"].forEach((name) => {
+    es.addEventListener(name, (e) => addEvent(name, e.data));
+  });
+}
+
+function addEvent(name, data) {
+  const div = document.createElement("div");
+  div.className = "evt";
+  let d = {};
+  try { d = JSON.parse(data); } catch (_) {}
+  div.textContent = new Date().toLocaleTimeString() + "  " + name + "  " + JSON.stringify(d);
+  const box = $("events");
+  box.prepend(div);
+  while (box.children.length > 50) box.lastChild.remove();
+}
+
+async function qrStart() {
+  setQrStatus("starting…");
+  const r = await api("/api/v1/qr/start", { method: "POST" });
+  const b = await j(r);
+  if (b.ok === false) { setQrStatus("error: " + b.error, "err"); return; }
+  $("qr").innerHTML = b.qrcode_svg || "";
+  setQrStatus("scan within " + b.expires_in + "s");
+  showPin(false);
+  currentLoginId = b.login_id;
+  clearInterval(qrTimer);
+  qrTimer = setInterval(() => qrPoll(b.login_id), 2000);
+}
+
+async function qrPoll(loginId) {
+  const r = await api("/api/v1/qr/status?login_id=" + encodeURIComponent(loginId));
+  const b = await j(r);
+  if (b.ok === false) { setQrStatus("error: " + b.error, "err"); clearInterval(qrTimer); return; }
+  setQrStatus(b.status + " — " + (b.message || ""));
+  if (b.qrcode_svg) $("qr").innerHTML = b.qrcode_svg;
+  if (b.status === "need_verifycode") { showPin(true); return; }
+  showPin(false);
+  if (b.status === "confirmed") { clearInterval(qrTimer); refreshStatus(); }
+  if (b.status === "expired") { clearInterval(qrTimer); setQrStatus(b.message, "warn"); }
+}
+
+async function qrVerify() {
+  if (!currentLoginId) { setQrStatus("no login in progress", "warn"); return; }
+  const r = await api("/api/v1/qr/verify", {
+    method: "POST",
+    body: JSON.stringify({ login_id: currentLoginId, verify_code: $("pin").value }),
+  });
+  const b = await j(r);
+  setQrStatus(b.status + " — " + (b.message || b.error || ""));
+  if (b.status === "confirmed") { clearInterval(qrTimer); refreshStatus(); }
+}
+
+function showPin(on) {
+  $("pin").style.display = on ? "" : "none";
+  $("qr-verify").style.display = on ? "" : "none";
+}
+
+function setQrStatus(text, cls) { $("qr-status").innerHTML = `<span class="${cls || ""}">${esc(text)}</span>`; }
+
+$("save-token").onclick = () => {
+  localStorage.setItem("wb-token", $("token").value.trim());
+  boot();
+};
+$("logout").onclick = async () => {
+  await api("/api/v1/logout", { method: "POST" });
+  refreshStatus();
+};
+$("qr-start").onclick = qrStart;
+$("qr-verify").onclick = qrVerify;
+$("send").onclick = async () => {
+  const r = await api("/api/v1/send", {
+    method: "POST",
+    body: JSON.stringify({ to: $("send-to").value, text: $("send-text").value }),
+  });
+  const b = await j(r);
+  say(JSON.stringify(b), b.ok ? "ok" : "err");
+};
+
+function boot() {
+  const t = localStorage.getItem("wb-token") || "";
+  $("token").value = t;
+  clearInterval(pollTimer);
+  pollTimer = setInterval(refreshStatus, 5000);
+  refreshStatus();
+  startEvents();
+}
+boot();
+</script>
+</body>
+</html>

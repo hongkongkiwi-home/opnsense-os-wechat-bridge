@@ -214,6 +214,22 @@ impl Config {
         Ok(token)
     }
 
+    /// Engine tunables derived from this config (main + QR re-login build).
+    #[allow(dead_code)] // task 3.2 QR login rebuild path
+    pub fn engine_options(&self) -> crate::engine::EngineOptions {
+        crate::engine::EngineOptions {
+            auto_flush: self.auto_flush,
+            send_spacing: std::time::Duration::from_millis(self.send_spacing_ms),
+            stale_retry: std::time::Duration::from_secs(
+                self.stale_retry_hours.saturating_mul(3600),
+            ),
+            pending_ttl_hours: self.pending_ttl_hours,
+            text_chunk_limit: self.text_chunk_limit,
+            flush_budget: crate::engine::EngineOptions::default().flush_budget,
+            sweep_interval: crate::engine::EngineOptions::default().sweep_interval,
+        }
+    }
+
     /// Loads the MCP token from the explicit env, the mcp-token file, or
     /// generates one — same contract as [`Self::resolve_token`], but a
     /// separate secret so agents can be revoked independently of API users.

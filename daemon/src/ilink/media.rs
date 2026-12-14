@@ -171,6 +171,74 @@ pub fn image_key(item: &Item) -> Option<[u8; 16]> {
     parse_aes_key(b64)
 }
 
+/// The inbound download source for an item's media: `full_url` when the
+/// server supplied one, else the raw `encrypt_query_param` (§Media).
+pub fn item_media_param(item: &Item) -> Option<String> {
+    let media = item
+        .image_item
+        .as_ref()
+        .and_then(|i| i.media.as_ref())
+        .or_else(|| item.video_item.as_ref().and_then(|v| v.media.as_ref()))
+        .or_else(|| item.file_item.as_ref().and_then(|f| f.media.as_ref()))
+        .or_else(|| item.voice_item.as_ref().and_then(|v| v.media.as_ref()))?;
+    media
+        .full_url
+        .clone()
+        .or_else(|| media.encrypt_query_param.clone())
+}
+
+/// The AES key for an inbound item (images prefer the plain-hex aeskey).
+pub fn item_key(item: &Item) -> Option<[u8; 16]> {
+    match item.r#type {
+        item_type::IMAGE => image_key(item),
+        _ => {
+            let media = item
+                .video_item
+                .as_ref()
+                .and_then(|v| v.media.as_ref())
+                .or_else(|| item.file_item.as_ref().and_then(|f| f.media.as_ref()))
+                .or_else(|| item.voice_item.as_ref().and_then(|v| v.media.as_ref()))?;
+            parse_aes_key(media.aes_key.as_deref()?)
+        }
+    }
+}
+
+/// MediaKind + extension for an inbound item (§Media: 2→jpg, 3→silk,
+/// 4→bin, 5→mp4).
+pub fn item_kind(item: &Item) -> Option<(MediaKind, &'static str)> {
+    match item.r#type {
+        item_type::IMAGE => Some((MediaKind::Image, "jpg")),
+        item_type::VOICE => Some((MediaKind::Voice, "silk")),
+        item_type::FILE => Some((MediaKind::File, "bin")),
+        item_type::VIDEO => Some((MediaKind::Video, "mp4")),
+        _ => None,
+    }
+}
+
+/// MIME type for a downloaded inbound medium.
+pub fn media_mime(kind: MediaKind) -> &'static str {
+    match kind {
+        MediaKind::Image => "image/jpeg",
+        MediaKind::Video => "video/mp4",
+        MediaKind::Voice => "audio/silk",
+        MediaKind::File => "application/octet-stream",
+    }
+}
+
+/// Strip a file name down to a safe single path segment.
+pub fn safe_file_name(raw: Option<&str>) -> Option<String> {
+    let raw = raw?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let cleaned: String = raw
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') { c } else { '_' })
+        .collect();
+    let cleaned = cleaned.trim_matches('_');
+    (!cleaned.is_empty() && !cleaned.starts_with('.')).then(|| cleaned.to_string())
+}
+
 /// `n` random bytes from `path` (production: /dev/urandom). Errors are
 /// returned — never a time/pid PRNG fallback, these bytes are AES keys and
 /// filekeys.

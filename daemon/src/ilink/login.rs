@@ -49,9 +49,11 @@ fn required_id(v: Option<String>, what: &str) -> Result<String, IlinkError> {
 /// One step of the QR state machine.
 #[derive(Debug, Clone, PartialEq)]
 pub enum QrEvent {
-    /// `wait` | `scaned` (and unrecognized statuses — keep polling, muse
-    /// behavior). The 35 s long-poll timeout counts as a wait.
+    /// `wait` (and unrecognized statuses — keep polling, muse behavior).
+    /// The 35 s long-poll timeout counts as a wait.
     Waiting,
+    /// `scaned`: the QR was scanned on the phone, confirmation pending.
+    Scanned,
     /// `scaned_but_redirect`: subsequent polls continue on the new host
     /// (already switched in `QrLogin::base_url`).
     Redirected(String),
@@ -202,7 +204,8 @@ impl QrLogin {
                     qr_url: self.qr_url.clone(),
                 })
             }
-            // "wait", "scaned", unrecognized spellings → keep polling (muse).
+            Some("scaned") => Ok(QrEvent::Scanned),
+            // "wait" and unrecognized spellings → keep polling (muse).
             // "canceled" is terminal: the login was rejected on the phone —
             // fail fast instead of polling to the deadline (muse
             // LOGIN_FAILED:canceled).
@@ -253,7 +256,10 @@ impl QrLogin {
                 Err(e) => return Err(e),
             };
             match event {
-                QrEvent::Waiting | QrEvent::Redirected(_) | QrEvent::Refreshed { .. } => {
+                QrEvent::Waiting
+                | QrEvent::Scanned
+                | QrEvent::Redirected(_)
+                | QrEvent::Refreshed { .. } => {
                     tokio::time::sleep(self.poll_pause).await;
                 }
                 QrEvent::NeedPin => return Ok(QrOutcome::NeedPin),

@@ -76,7 +76,9 @@ struct Queue {
 
 /// Dispatch handle: `emit`/`emit_alert` enqueue, the worker signs and POSTs.
 /// Dropping the dispatcher closes the queue; the worker drains in-flight
-/// deliveries and exits.
+/// deliveries and exits. Clones share the same queue and worker (re-login
+/// hands a fresh handle to each rebuilt engine).
+#[derive(Clone)]
 pub struct WebhookDispatcher {
     url: Option<String>,
     secret: String,
@@ -202,6 +204,12 @@ impl WebhookDispatcher {
             q.push_back(ev);
         }
         self.queue.notify.notify_one();
+    }
+
+    /// True when a webhook endpoint is configured (events are delivered,
+    /// not just dropped by the null dispatcher).
+    pub fn configured(&self) -> bool {
+        self.url.is_some()
     }
 }
 
