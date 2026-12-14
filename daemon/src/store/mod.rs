@@ -3,6 +3,7 @@
 
 pub mod contacts;
 pub mod cursor;
+pub mod journal;
 pub mod session;
 
 use std::fs::{OpenOptions};
@@ -104,7 +105,7 @@ pub fn rotated_path(path: &Path) -> PathBuf {
 /// Parse the JSON values from JSONL bytes, newest line last. Malformed or
 /// empty lines (a crash-truncated tail) are skipped, so a torn final write
 /// never poisons readers.
-fn jsonl_values(bytes: &[u8]) -> Vec<serde_json::Value> {
+pub(crate) fn jsonl_values(bytes: &[u8]) -> Vec<serde_json::Value> {
     bytes
         .split(|&b| b == b'\n')
         .filter(|line| !line.is_empty())
