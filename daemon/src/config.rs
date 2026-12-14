@@ -227,6 +227,7 @@ impl Config {
             text_chunk_limit: self.text_chunk_limit,
             flush_budget: crate::engine::EngineOptions::default().flush_budget,
             sweep_interval: crate::engine::EngineOptions::default().sweep_interval,
+            builtin_commands: self.builtin_commands,
         }
     }
 

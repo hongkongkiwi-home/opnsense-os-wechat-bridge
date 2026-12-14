@@ -27,6 +27,7 @@ use crate::store::session::Session;
 use crate::store::unix_now;
 use crate::webhook::WebhookDispatcher;
 use delivery::OutboundGate;
+use outbound::{SendRequest, SendResponse};
 
 fn kind_word(kind: crate::ilink::media::MediaKind) -> &'static str {
     match kind {
@@ -90,6 +91,10 @@ pub struct EngineOptions {
     pub flush_budget: usize,
     /// How often the engine loop runs the TTL sweeper (0 disables it).
     pub sweep_interval: Duration,
+    /// Reply to `/help`, `/uid`, `/pull`, `/status` inbound text commands
+    /// before the webhook fan-out (WECHAT_BUILTIN_COMMANDS, default off;
+    /// §Task 4.3 — the fanned-out payload still carries is_command:true).
+    pub builtin_commands: bool,
 }
 
 impl Default for EngineOptions {
@@ -102,12 +107,73 @@ impl Default for EngineOptions {
             text_chunk_limit: crate::ilink::send::TEXT_CHUNK_LIMIT,
             flush_budget: 20,
             sweep_interval: Duration::from_secs(600),
+            builtin_commands: false,
         }
     }
 }
 
 /// Bound for the echo-await map (sends with no echo ever confirming).
 const ECHO_AWAIT_CAP: usize = 2048;
+
+/// Builtin WeChat-side text commands (§Task 4.3, opt-in).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BuiltinCommand {
+    Help,
+    Uid,
+    Pull,
+    Status,
+}
+
+/// First whitespace-separated token, lowercased; the rest is the args
+/// (yuuouu `_normalize_command`'s split).
+pub(crate) fn split_command(text: &str) -> (String, String) {
+    let mut parts = text.trim().splitn(2, char::is_whitespace);
+    let command = parts.next().unwrap_or("").to_lowercase();
+    let args = parts.next().unwrap_or("").trim().to_string();
+    (command, args)
+}
+
+/// Parse builtin command text (`/help`, `/uid`, `/pull`, `/status` — case
+/// and whitespace tolerant). Unknown `/x` and non-command text are None:
+/// they fan out to webhooks untouched.
+pub(crate) fn parse_builtin_command(text: Option<&str>) -> Option<BuiltinCommand> {
+    let (command, _) = split_command(text?);
+    let command = command.strip_prefix('/')?;
+    match command {
+        "help" => Some(BuiltinCommand::Help),
+        "uid" => Some(BuiltinCommand::Uid),
+        "pull" => Some(BuiltinCommand::Pull),
+        "status" => Some(BuiltinCommand::Status),
+        _ => None,
+    }
+}
+
+/// One-line outcome for the log (keeps the command path quiet).
+fn stage_of_summary(resp: &SendResponse) -> String {
+    match resp {
+        SendResponse::Direct { stage, .. }
+        | SendResponse::Replayed { stage, .. } => stage_code_word(stage),
+        SendResponse::AcceptedUnconfirmed => "accepted_unconfirmed".into(),
+        SendResponse::Buffered { .. } => "buffered".into(),
+        SendResponse::Refused { .. } => "refused".into(),
+        SendResponse::Failed { .. } => "failed".into(),
+        SendResponse::IdempotencyConflict => "conflict".into(),
+    }
+}
+
+fn stage_code_word(stage: &delivery::DeliveryStage) -> String {
+    match stage {
+        delivery::DeliveryStage::Direct { .. } => "direct",
+        delivery::DeliveryStage::Confirmed { .. } => "confirmed",
+        delivery::DeliveryStage::AcceptedUnconfirmed => "accepted_unconfirmed",
+        delivery::DeliveryStage::Buffered { .. } => "buffered",
+        delivery::DeliveryStage::Pulled { .. } => "pulled",
+        delivery::DeliveryStage::Uncertain => "uncertain",
+        delivery::DeliveryStage::Discarded => "discarded",
+        delivery::DeliveryStage::Failed { .. } => "failed",
+    }
+    .to_string()
+}
 
 pub struct Engine {
     pub opts: EngineOptions,
@@ -338,33 +404,44 @@ impl Engine {
             text: parsed.text.clone(),
             msg_type: parsed.msg_type,
         });
+        // §Task 4.3: opt-in builtin commands reply BEFORE the webhook
+        // fan-out; the fanned-out payload below still carries
+        // is_command:true (+ the command/args split) so AI consumers can
+        // filter command text out of their pipelines.
+        if self.opts.builtin_commands
+            && let Some(cmd) = parse_builtin_command(parsed.text.as_deref())
+        {
+            self.run_builtin_command(&from, cmd).await;
+        }
         // §Canonical webhook payload (§Task 3.5): media is populated from
         // the downloaded file when the fetch succeeds; failures degrade to
         // media:null with a logged warning (the message still fans out).
         let media_meta = self.persist_inbound_media(&entry).await;
-        self.webhook.emit_user(
-            "message.received",
-            &from,
-            m.message_id.as_ref().map(|id| id.0),
-            serde_json::json!({
-                "source": "wechat-bridge",
-                "event": "message.received",
-                "account_id": self.account_id,
-                "from_user": from,
-                "from_name": parsed.from_name,
-                "text": parsed.text,
-                "msg_type": parsed.msg_type,
-                "message_id": m.message_id.as_ref().map(|id| id.0),
-                "reference": parsed.quote,
-                "media": media_meta,
-                "timestamp": entry.ts,
-                "is_command": parsed
-                    .text
-                    .as_deref()
-                    .map(|t| t.starts_with('/'))
-                    .unwrap_or(false),
-            }),
-        );
+        let is_command = parsed
+            .text
+            .as_deref()
+            .map(|t| t.starts_with('/'))
+            .unwrap_or(false);
+        let mut payload = serde_json::json!({
+            "source": "wechat-bridge",
+            "event": "message.received",
+            "account_id": self.account_id,
+            "from_user": from,
+            "from_name": parsed.from_name,
+            "text": parsed.text,
+            "msg_type": parsed.msg_type,
+            "message_id": m.message_id.as_ref().map(|id| id.0),
+            "reference": parsed.quote,
+            "media": media_meta,
+            "timestamp": entry.ts,
+            "is_command": is_command,
+        });
+        if is_command {
+            let (command, args) = split_command(parsed.text.as_deref().unwrap_or(""));
+            payload["command"] = serde_json::Value::String(command);
+            payload["args"] = serde_json::Value::String(args);
+        }
+        self.webhook.emit_user("message.received", &from, m.message_id.as_ref().map(|id| id.0), payload);
         if !to_flush.is_empty() {
             let report = self.flush_contact(&from).await;
             if !report.flushed.is_empty() {
@@ -386,6 +463,45 @@ impl Engine {
                 );
             }
         }
+    }
+
+    /// `/pull` + the static replies (§Task 4.3): best-effort send back to
+    /// the sender; failures log and move on (the command never blocks the
+    /// inbound pipeline).
+    async fn run_builtin_command(self: &Arc<Self>, from: &str, cmd: BuiltinCommand) {
+        if from.is_empty() {
+            return;
+        }
+        let text = match cmd {
+            BuiltinCommand::Help => "Builtin commands: /help, /uid, /pull, /status".to_string(),
+            BuiltinCommand::Uid => format!("Your user_id: {from}"),
+            BuiltinCommand::Pull => {
+                let report = self.flush_contact(from).await;
+                if report.flushed.is_empty() {
+                    "No buffered messages.".to_string()
+                } else {
+                    format!("Flushed {} buffered message(s).", report.flushed.len())
+                }
+            }
+            BuiltinCommand::Status => {
+                format!(
+                    "status: logged_in=true, contacts={}, pending={}, uptime={}s",
+                    self.contacts.count(),
+                    self.pending.total(),
+                    unix_now().saturating_sub(self.session.created_at),
+                )
+            }
+        };
+        let resp = self
+            .send_text(SendRequest {
+                to_query: from,
+                text: &text,
+                source: "builtin_command",
+                request_id: None,
+                allow_buffer: true,
+            })
+            .await;
+        log::info!("builtin command {cmd:?} from {from}: {}", stage_of_summary(&resp));
     }
 
     /// Bot-echo delivery confirmation (§Task 2.5): a message_id we sent and
@@ -1553,6 +1669,141 @@ mod tests {
         }
         let _ = shutdown_tx.send(true);
         let _ = run_task.await;
+        let _ = std::fs::remove_dir_all(&fx.dir);
+    }
+
+    // ---- §Task 4.3: builtin commands (opt-in, WECHAT_BUILTIN_COMMANDS) ----
+
+    #[test]
+    fn builtin_command_parsing_table() {
+        // Exact matches.
+        assert_eq!(parse_builtin_command(Some("/help")), Some(BuiltinCommand::Help));
+        assert_eq!(parse_builtin_command(Some("/uid")), Some(BuiltinCommand::Uid));
+        assert_eq!(parse_builtin_command(Some("/pull")), Some(BuiltinCommand::Pull));
+        assert_eq!(parse_builtin_command(Some("/status")), Some(BuiltinCommand::Status));
+        // Case + surrounding whitespace tolerant; args carried separately.
+        assert_eq!(parse_builtin_command(Some("  /UID 42 ")), Some(BuiltinCommand::Uid));
+        assert_eq!(split_command("/pull now").1, "now");
+        assert_eq!(split_command("  /STATUS ").0, "/status");
+        // Unknown /commands and non-command text fan out untouched.
+        assert_eq!(parse_builtin_command(Some("/unknown")), None);
+        assert_eq!(parse_builtin_command(Some("/helpx")), None);
+        assert_eq!(parse_builtin_command(Some("hello there")), None);
+        assert_eq!(parse_builtin_command(Some("   ")), None);
+        assert_eq!(parse_builtin_command(None), None);
+    }
+
+    #[tokio::test]
+    async fn builtin_commands_default_off_fan_out_without_reply() {
+        let fx = fixture("builtin-off", true); // EngineOptions::default → builtin_commands: false
+        let msg = inbound_msg(1001, "u@im.wechat", "/status", "ctx-1");
+        fx.engine.handle_poll_event(PollEvent::Messages(vec![msg])).await;
+        wait_for_requests(&fx.hooks, 1).await;
+        // The command text still fans out, marked as a command...
+        let body = fx.hooks.request(0).body_json();
+        assert_eq!(body["text"], "/status");
+        assert_eq!(body["is_command"], true);
+        assert_eq!(body["command"], "/status");
+        // ...but nothing is sent back on the ilink transport.
+        assert_eq!(fx.ilink.request_count(), 0);
+        let _ = std::fs::remove_dir_all(&fx.dir);
+    }
+
+    #[tokio::test]
+    async fn builtin_commands_reply_before_fan_out_and_mark_payload() {
+        let fx = fixture_opts(
+            "builtin-on",
+            EngineOptions { builtin_commands: true, ..Default::default() },
+            &[],
+        );
+        for (i, (text, reply_contains)) in [
+            ("/help", "Builtin commands: /help, /uid, /pull, /status"),
+            ("/UID", "Your user_id: u@im.wechat"),
+            ("/status", "logged_in=true"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            fx.ilink.push(send_ok(9000));
+            let msg = inbound_msg(1000 + i as u64, "u@im.wechat", text, "ctx-1");
+            fx.engine.handle_poll_event(PollEvent::Messages(vec![msg])).await;
+            // The reply went out to the sender via the outbound path...
+            let sent_body = fx.ilink.last_request().body_json();
+            let sent = sent_body["msg"]["item_list"][0]["text_item"]["text"]
+                .as_str()
+                .unwrap();
+            assert!(sent.contains(reply_contains), "{text}: reply was {sent:?}");
+            // ...and the fanned-out webhook payload is still command-marked.
+            wait_for_requests(&fx.hooks, i + 1).await;
+            let hook = fx.hooks.last_request().body_json();
+            assert_eq!(hook["is_command"], true);
+            assert_eq!(hook["command"], text.to_lowercase());
+            assert_eq!(hook["args"], "");
+        }
+        let _ = std::fs::remove_dir_all(&fx.dir);
+    }
+
+    #[tokio::test]
+    async fn builtin_pull_flushes_sender_buffer() {
+        let fx = fixture_opts(
+            "builtin-pull",
+            EngineOptions { builtin_commands: true, ..Default::default() },
+            &[],
+        );
+        // Learn the contact, prime it to the send limit, buffer two messages.
+        let learn = inbound_msg(1, "u@im.wechat", "ping", "ctx-0");
+        fx.engine.handle_poll_event(PollEvent::Messages(vec![learn])).await;
+        for _ in 0..10 {
+            fx.engine.contacts.record_send("u@im.wechat", crate::store::contacts::DeliveryStatus::Normal).unwrap();
+        }
+        for text in ["first", "second"] {
+            fx.engine
+                .send_text(SendRequest {
+                    to_query: "u@im.wechat",
+                    text,
+                    source: "api",
+                    request_id: None,
+                    allow_buffer: true,
+                })
+                .await;
+        }
+        assert_eq!(fx.engine.pending.pending_for("u@im.wechat").len(), 2);
+        // /pull: the flush (2 sends) + the flush-count reply (1 send).
+        fx.ilink.push(send_ok(7001));
+        fx.ilink.push(send_ok(7002));
+        fx.ilink.push(send_ok(7003));
+        let pull = inbound_msg(2, "u@im.wechat", "/pull", "ctx-2");
+        fx.engine.handle_poll_event(PollEvent::Messages(vec![pull])).await;
+        assert_eq!(fx.engine.pending.pending_for("u@im.wechat").len(), 0, "/pull drained the buffer");
+        let reply_body = fx.ilink.last_request().body_json();
+        let reply = reply_body["msg"]["item_list"][0]["text_item"]["text"].as_str().unwrap();
+        assert_eq!(reply, "Flushed 2 buffered message(s).");
+        let _ = std::fs::remove_dir_all(&fx.dir);
+    }
+
+    #[tokio::test]
+    async fn builtin_unknown_command_fans_out_without_reply() {
+        let fx = fixture_opts(
+            "builtin-unknown",
+            EngineOptions { builtin_commands: true, ..Default::default() },
+            &[],
+        );
+        fx.engine
+            .handle_poll_event(PollEvent::Messages(vec![inbound_msg(
+                1001,
+                "u@im.wechat",
+                "/deploy prod",
+                "ctx-1",
+            )]))
+            .await;
+        wait_for_requests(&fx.hooks, 1).await;
+        // Unknown commands are consumer business: passed through, not answered.
+        let body = fx.hooks.request(0).body_json();
+        assert_eq!(body["text"], "/deploy prod");
+        assert_eq!(body["is_command"], true);
+        assert_eq!(body["command"], "/deploy");
+        assert_eq!(body["args"], "prod");
+        assert_eq!(fx.ilink.request_count(), 0);
         let _ = std::fs::remove_dir_all(&fx.dir);
     }
 }

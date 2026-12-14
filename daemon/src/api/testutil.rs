@@ -149,6 +149,7 @@ pub fn fast_engine_opts() -> crate::engine::EngineOptions {
         text_chunk_limit: 4000,
         flush_budget: 20,
         sweep_interval: Duration::ZERO,
+        builtin_commands: false,
     }
 }
 
