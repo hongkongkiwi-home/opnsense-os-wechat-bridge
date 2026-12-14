@@ -348,6 +348,38 @@ impl Engine {
             }),
         );
     }
+
+    /// Alert: a QR login confirmed and the session persisted. The QR flow
+    /// (Phase 3) calls this right before starting the poller.
+    pub fn notify_login(&self) {
+        log::info!("login completed for {}", self.account_id);
+        let _ = self.bus.send(Event::Login);
+        self.webhook.emit(
+            "login",
+            None,
+            serde_json::json!({
+                "event": "login",
+                "account_id": self.account_id,
+                "timestamp": unix_now(),
+            }),
+        );
+    }
+
+    /// Alert: logout (API or expired-session cleanup). The caller stops
+    /// the poller; this only fans the event out.
+    pub fn notify_logout(&self) {
+        log::info!("logout for {}", self.account_id);
+        let _ = self.bus.send(Event::Logout);
+        self.webhook.emit(
+            "logout",
+            None,
+            serde_json::json!({
+                "event": "logout",
+                "account_id": self.account_id,
+                "timestamp": unix_now(),
+            }),
+        );
+    }
 }
 
 #[cfg(test)]
@@ -407,6 +439,10 @@ mod tests {
     }
 
     fn fixture(name: &str, auto_flush: bool) -> Fixture {
+        fixture_with(name, auto_flush, &[], Duration::ZERO)
+    }
+
+    fn fixture_with(name: &str, auto_flush: bool, allowed: &[&str], stale_retry: Duration) -> Fixture {
         let dir = tempdir(name);
         let ilink = Arc::new(FakeTransport::new(vec![]));
         // Looping: every accepted POST replays 200 {"ok":true} forever.
@@ -417,7 +453,7 @@ mod tests {
             hooks.clone(),
             Some("http://127.0.0.1:9123/hook".into()),
             "hook-secret".into(),
-            Arc::new(Vec::new()),
+            Arc::new(allowed.iter().map(|s| s.to_string()).collect()),
             Duration::ZERO,
             5,
         );
@@ -427,7 +463,7 @@ mod tests {
             EngineOptions {
                 auto_flush,
                 send_spacing: Duration::ZERO,
-                stale_retry: Duration::ZERO,
+                stale_retry,
                 pending_ttl_hours: 72,
             },
             ilink.clone(),
@@ -921,6 +957,98 @@ mod tests {
         assert_eq!(fx.ilink.request_count(), 1, "no auto-retry after timeout");
         assert_eq!(fx.engine.contacts.get("u@im.wechat").unwrap().consecutive_sends, 0,
             "uncertain never bumps the counter");
+        let _ = std::fs::remove_dir_all(&fx.dir);
+    }
+
+    #[tokio::test]
+    async fn login_and_logout_alerts_fan_out_to_bus_and_webhook() {
+        let fx = fixture("alerts", true);
+        let mut events = fx.engine.subscribe();
+        fx.engine.notify_login();
+        match next_event(&mut events, "Login").await {
+            Event::Login => {}
+            other => panic!("wrong event {other:?}"),
+        }
+        wait_for_hook_event(&fx.hooks, "login").await;
+        fx.engine.notify_logout();
+        match next_event(&mut events, "Logout").await {
+            Event::Logout => {}
+            other => panic!("wrong event {other:?}"),
+        }
+        wait_for_hook_event(&fx.hooks, "logout").await;
+        // Payloads carry the account id.
+        let login_req = (0..fx.hooks.request_count())
+            .map(|i| fx.hooks.request(i))
+            .find(|r| r.header("x-wb-event") == Some("login"))
+            .expect("login webhook");
+        let body: serde_json::Value =
+            serde_json::from_slice(login_req.body.as_deref().unwrap()).unwrap();
+        assert_eq!(body["event"], "login");
+        assert_eq!(body["account_id"], "acct-10001");
+        let _ = std::fs::remove_dir_all(&fx.dir);
+    }
+
+    #[tokio::test]
+    async fn allowed_senders_gate_on_webhook_fanout() {
+        let fx = fixture_with("gate", true, &["u@im.wechat"], Duration::ZERO);
+        let mut events = fx.engine.subscribe();
+        // Non-allowed sender: journaled + on the bus, but NOT webhookevent.
+        let stranger = inbound_msg(1002, "stranger@im.wechat", "who?", "ctx-s");
+        fx.engine.handle_poll_event(PollEvent::Messages(vec![stranger])).await;
+        match next_event(&mut events, "MessageReceived (stranger)").await {
+            Event::MessageReceived { from, .. } => assert_eq!(from, "stranger@im.wechat"),
+            other => panic!("wrong event {other:?}"),
+        }
+        // Allowed sender: webhook fires.
+        let allowed = inbound_msg(1003, "u@im.wechat", "hi!", "ctx-1");
+        fx.engine.handle_poll_event(PollEvent::Messages(vec![allowed])).await;
+        wait_for_hook_event(&fx.hooks, "message.received").await;
+        let reqs: Vec<String> = (0..fx.hooks.request_count())
+            .filter_map(|i| fx.hooks.request(i).header("x-wb-event").map(str::to_string))
+            .collect();
+        assert_eq!(reqs, vec!["message.received"], "stranger's message was gated");
+        let body: serde_json::Value =
+            serde_json::from_slice(fx.hooks.request(0).body.as_deref().unwrap()).unwrap();
+        assert_eq!(body["from_user"], "u@im.wechat");
+        // Both senders are still journaled (the gate is fan-out only).
+        assert_eq!(fx.engine.journal.read_range(1, 10).unwrap().len(), 2);
+        let _ = std::fs::remove_dir_all(&fx.dir);
+    }
+
+    #[tokio::test]
+    async fn session_expired_with_stale_retry_keeps_polling() {
+        // stale_retry = 150 ms: after -14 the poller pauses, probes again,
+        // and the engine must still consume the next batch.
+        let fx = fixture_with("retry", true, &[], Duration::from_millis(150));
+        let mut events = fx.engine.subscribe();
+        fx.ilink.push(json_resp(serde_json::json!({
+            "ret": -14, "errmsg": "session expired",
+        })));
+        fx.ilink.push(json_resp(serde_json::json!({
+            "ret": 0,
+            "msgs": [{
+                "seq": 2,
+                "message_id": 1005,
+                "from_user_id": "u@im.wechat",
+                "message_type": 1,
+                "item_list": [{"type": 1, "text_item": {"text": "back online"}}],
+            }],
+        })));
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let engine = fx.engine.clone();
+        let run_task = tokio::spawn(async move { engine.run(shutdown_rx.clone()).await });
+        match next_event(&mut events, "SessionExpired").await {
+            Event::SessionExpired => {}
+            other => panic!("wrong event {other:?}"),
+        }
+        // The retry round delivers a message: the loop is still alive.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while fx.engine.journal.read_range(1, 10).unwrap().is_empty() {
+            assert!(Instant::now() < deadline, "engine stopped retrying");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let _ = shutdown_tx.send(true);
+        let _ = run_task.await;
         let _ = std::fs::remove_dir_all(&fx.dir);
     }
 }
