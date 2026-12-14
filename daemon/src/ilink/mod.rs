@@ -7,6 +7,7 @@ pub mod login;
 pub mod poll;
 pub mod send;
 pub mod types;
+pub mod typing;
 
 use std::time::Duration;
 
