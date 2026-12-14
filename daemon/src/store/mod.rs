@@ -79,6 +79,14 @@ pub fn read_optional(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
 /// previous `.1` — two-generation cap, journal ≤ 2 × max_bytes). Single
 /// oversize lines are still appended (rotate first, then write). No fsync:
 /// these journals are replay-safe by seq/dedupe, not by durability.
+///
+/// SAFETY (concurrency): there is deliberately NO internal mutex — the
+/// metadata-check + rotate + append sequence is not atomic. The single
+/// caller (`Journal::append`) must serialize appends per path (today:
+/// the journal owns the only handle; callers that add a second writer to
+/// the same path must add a lock here or interleave a rotation with an
+/// append, corrupting the .1 generation). Readers (`read_range`) tolerate
+/// a concurrent append: `jsonl_values` skips torn lines.
 pub fn append_jsonl(path: &Path, value: &serde_json::Value, max_bytes: u64) -> std::io::Result<()> {
     let mut line = serde_json::to_vec(value)?;
     line.push(b'\n');

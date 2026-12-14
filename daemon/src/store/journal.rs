@@ -175,6 +175,10 @@ impl Journal {
 
     /// Entries with `seq >= from_seq`, oldest first, capped at `limit`,
     /// reading the rotated `.1` before the live file.
+    ///
+    /// Concurrency: safe against a concurrent `append` (a mid-write line
+    /// is skipped by `jsonl_values`); the snapshot may be one line stale,
+    /// never torn. No lock is taken — see `append_jsonl`'s SAFETY note.
     pub fn read_range(&self, from_seq: u64, limit: usize) -> std::io::Result<Vec<JournalEntry>> {
         let mut out = Vec::new();
         if limit == 0 {

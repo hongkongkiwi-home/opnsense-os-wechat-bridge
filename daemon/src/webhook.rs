@@ -1,15 +1,23 @@
 //! Signed webhook fan-out (§Canonical API webhook outbound): `POST` JSON
 //! with `X-WB-Signature: sha256=<hex hmac(body)>`, `X-WB-Event`, and
-//! `X-WB-Message-Id`. Retries: 5 attempts, 1 s→60 s exponential backoff
-//! (+ ±20 % jitter), then the event is dropped with a logged error (the
-//! SSE bus still has it). WECHAT_ALLOWED_SENDERS gates user-scoped events.
+//! `X-WB-Message-Id`. Concurrency model: events are delivered by one
+//! spawned task each behind an in-flight cap (WEBHOOK_MAX_INFLIGHT), so a
+//! slow endpoint cannot head-of-line block later events; delivery order
+//! is therefore NOT FIFO. The queue is bounded at WEBHOOK_QUEUE_CAP:
+//! when full the OLDEST queued event is dropped with a logged error
+//! (newest kept — the receiver most needs current state). Retries: 5
+//! attempts, 1 s→60 s exponential backoff (+ ±20 % jitter), then the
+//! event is dropped with a logged error (the SSE bus still has it).
+//! WECHAT_ALLOWED_SENDERS gates user-scoped events.
 
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, Semaphore};
 
 use crate::ilink::media::hex_encode;
 use crate::net::client::Transport;
@@ -22,6 +30,11 @@ pub const WEBHOOK_BACKOFF_BASE: Duration = Duration::from_secs(1);
 pub const WEBHOOK_BACKOFF_MAX: Duration = Duration::from_secs(60);
 /// Per-attempt POST timeout.
 pub const WEBHOOK_TIMEOUT: Duration = Duration::from_secs(15);
+/// Concurrent in-flight deliveries (a slow endpoint blocks its own
+/// retries, never the events queued behind it).
+pub const WEBHOOK_MAX_INFLIGHT: usize = 8;
+/// Queued-event bound; overflow drops the OLDEST queued event (logged).
+pub const WEBHOOK_QUEUE_CAP: usize = 256;
 
 /// HMAC-SHA256 body signature in the wire format
 /// `X-WB-Signature: sha256=<hex>`.
@@ -53,20 +66,37 @@ pub struct WebhookEvent {
     pub body: serde_json::Value,
 }
 
+/// Bounded drop-oldest queue shared by emitters and the worker.
+struct Queue {
+    inner: std::sync::Mutex<VecDeque<WebhookEvent>>,
+    notify: Notify,
+    closed: AtomicBool,
+    cap: usize,
+}
+
 /// Dispatch handle: `emit`/`emit_alert` enqueue, the worker signs and POSTs.
-/// Dropping the dispatcher closes the queue; the worker drains and exits.
+/// Dropping the dispatcher closes the queue; the worker drains in-flight
+/// deliveries and exits.
 pub struct WebhookDispatcher {
     url: Option<String>,
     secret: String,
     /// User ids allowed to trigger webhook fan-out (empty = all). Alerts
     /// (no user) always fan out.
     allowed_senders: Arc<Vec<String>>,
-    tx: mpsc::UnboundedSender<WebhookEvent>,
+    queue: Arc<Queue>,
+}
+
+impl Drop for WebhookDispatcher {
+    fn drop(&mut self) {
+        self.queue.closed.store(true, Ordering::SeqCst);
+        self.queue.notify.notify_one();
+    }
 }
 
 impl WebhookDispatcher {
-    /// Start the delivery worker. A `None` url returns a null dispatcher
-    /// that drops events without spawning anything.
+    /// Start the delivery worker with the default bounds. A `None` url
+    /// returns a null dispatcher that drops events without spawning
+    /// anything.
     pub fn start(
         transport: Arc<dyn Transport>,
         url: Option<String>,
@@ -75,28 +105,64 @@ impl WebhookDispatcher {
         backoff_base: Duration,
         attempts: u32,
     ) -> (Self, tokio::task::JoinHandle<()>) {
-        let (tx, rx) = mpsc::unbounded_channel();
+        Self::start_bounded(
+            transport,
+            url,
+            secret,
+            allowed_senders,
+            backoff_base,
+            attempts,
+            WEBHOOK_QUEUE_CAP,
+            WEBHOOK_MAX_INFLIGHT,
+        )
+    }
+
+    /// As `start`, with explicit queue / in-flight bounds (tests use tiny
+    /// bounds to exercise overflow and head-of-line behavior).
+    #[allow(clippy::too_many_arguments)] // mirrors `start` + the two bounds
+    pub fn start_bounded(
+        transport: Arc<dyn Transport>,
+        url: Option<String>,
+        secret: String,
+        allowed_senders: Arc<Vec<String>>,
+        backoff_base: Duration,
+        attempts: u32,
+        queue_cap: usize,
+        max_inflight: usize,
+    ) -> (Self, tokio::task::JoinHandle<()>) {
+        let queue = Arc::new(Queue {
+            inner: std::sync::Mutex::new(VecDeque::new()),
+            notify: Notify::new(),
+            closed: AtomicBool::new(false),
+            cap: queue_cap.max(1),
+        });
         let this = Self {
             url: url.clone(),
             secret: secret.clone(),
             allowed_senders: allowed_senders.clone(),
-            tx,
+            queue: queue.clone(),
         };
         let handle = match url {
             Some(url) => tokio::spawn(worker(
-                rx,
+                queue,
                 transport,
                 url,
                 secret,
                 allowed_senders,
                 backoff_base,
                 attempts,
+                max_inflight,
             )),
             None => {
-                // Nothing configured: drain the queue so senders never fail.
+                // Nothing configured: hold the handle until the dispatcher
+                // is dropped (events emitted before that are dropped).
                 tokio::spawn(async move {
-                    let mut rx = rx;
-                    while rx.recv().await.is_some() {}
+                    loop {
+                        if queue.closed.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        queue.notify.notified().await;
+                    }
                 })
             }
         };
@@ -115,85 +181,146 @@ impl WebhookDispatcher {
     /// Alert-class event (login, logout, session.expired, delivery.*):
     /// always fanned out.
     pub fn emit(&self, event: &str, message_id: Option<u64>, body: serde_json::Value) {
-        let _ = self.tx.send(WebhookEvent {
+        let ev = WebhookEvent {
             event: event.to_string(),
             message_id,
             body,
-        });
+        };
+        {
+            let mut q = self.queue.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if q.len() >= self.queue.cap {
+                // Bounded queue, drop-OLDEST: the newest event is the one
+                // the receiver most needs; the loss is loud.
+                if let Some(dropped) = q.pop_front() {
+                    log::error!(
+                        "webhook queue overflow: dropped oldest event '{}' (cap {})",
+                        dropped.event,
+                        self.queue.cap
+                    );
+                }
+            }
+            q.push_back(ev);
+        }
+        self.queue.notify.notify_one();
     }
 }
 
+#[allow(clippy::too_many_arguments)] // queue + transport + signing + retry knobs
 async fn worker(
-    mut rx: mpsc::UnboundedReceiver<WebhookEvent>,
+    queue: Arc<Queue>,
     transport: Arc<dyn Transport>,
     url: String,
     secret: String,
     _allowed_senders: Arc<Vec<String>>,
     backoff_base: Duration,
     attempts: u32,
+    max_inflight: usize,
 ) {
-    while let Some(ev) = rx.recv().await {
-        let body = match serde_json::to_vec(&ev.body) {
-            Ok(body) => body,
-            Err(e) => {
-                log::error!("webhook event {} not serializable: {e}", ev.event);
-                continue;
-            }
+    let inflight = Arc::new(Semaphore::new(max_inflight.max(1)));
+    loop {
+        // Acquire the permit BEFORE popping: the cap applies to taken
+        // events, so an event dropped from the queue by overflow can
+        // never deliver late, and a slow endpoint blocks only its own
+        // retries — later events spawn their own tasks.
+        let permit = inflight
+            .clone()
+            .acquire_owned()
+            .await
+            .expect("semaphore is never closed");
+        let ev = {
+            let mut q = queue.inner.lock().unwrap_or_else(|e| e.into_inner());
+            q.pop_front()
         };
-        let signature = sign_body(&secret, &body);
-        let mut headers = vec![
-            ("content-type".to_string(), "application/json".to_string()),
-            ("x-wb-signature".to_string(), signature),
-            ("x-wb-event".to_string(), ev.event.clone()),
-        ];
-        if let Some(id) = ev.message_id {
-            headers.push(("x-wb-message-id".to_string(), id.to_string()));
-        }
-        let mut delivered = false;
-        for attempt in 0..attempts.max(1) {
-            if attempt > 0 {
-                tokio::time::sleep(backoff_delay(backoff_base, attempt - 1)).await;
+        let Some(ev) = ev else {
+            if queue.closed.load(Ordering::SeqCst) {
+                break;
             }
-            let outcome = transport
-                .request(
-                    http::Method::POST,
-                    &url,
-                    &headers,
-                    Some(bytes::Bytes::from(body.clone())),
-                    WEBHOOK_TIMEOUT,
-                    None,
-                )
-                .await;
-            match outcome {
-                Ok(resp) if (200..300).contains(&resp.status) => {
-                    delivered = true;
-                    break;
-                }
-                Ok(resp) => {
-                    log::warn!(
-                        "webhook {} attempt {}/{}: http {}",
-                        ev.event,
-                        attempt + 1,
-                        attempts.max(1),
-                        resp.status
-                    );
-                }
-                Err(e) => {
-                    log::warn!("webhook {} attempt {}/{}: {e}", ev.event, attempt + 1, attempts.max(1));
-                }
+            queue.notify.notified().await;
+            continue; // permit drops with the iteration
+        };
+        // One task per event: delivery (and its retries) never blocks the
+        // events queued behind it.
+        let transport = transport.clone();
+        let url = url.clone();
+        let secret = secret.clone();
+        tokio::spawn(async move {
+            deliver_event(&*transport, &url, &secret, ev, backoff_base, attempts).await;
+            drop(permit);
+        });
+    }
+}
+
+/// Sign and POST one event with the retry/backoff loop (§Canonical
+/// webhook outbound). Dropped with a logged error after `attempts`.
+async fn deliver_event(
+    transport: &dyn Transport,
+    url: &str,
+    secret: &str,
+    ev: WebhookEvent,
+    backoff_base: Duration,
+    attempts: u32,
+) {
+    let body = match serde_json::to_vec(&ev.body) {
+        Ok(body) => body,
+        Err(e) => {
+            log::error!("webhook event {} not serializable: {e}", ev.event);
+            return;
+        }
+    };
+    let signature = sign_body(secret, &body);
+    let mut headers = vec![
+        ("content-type".to_string(), "application/json".to_string()),
+        ("x-wb-signature".to_string(), signature),
+        ("x-wb-event".to_string(), ev.event.clone()),
+    ];
+    if let Some(id) = ev.message_id {
+        headers.push(("x-wb-message-id".to_string(), id.to_string()));
+    }
+    let mut delivered = false;
+    for attempt in 0..attempts.max(1) {
+        if attempt > 0 {
+            tokio::time::sleep(backoff_delay(backoff_base, attempt - 1)).await;
+        }
+        let outcome = transport
+            .request(
+                http::Method::POST,
+                url,
+                &headers,
+                Some(bytes::Bytes::from(body.clone())),
+                WEBHOOK_TIMEOUT,
+                None,
+            )
+            .await;
+        match outcome {
+            Ok(resp) if (200..300).contains(&resp.status) => {
+                delivered = true;
+                break;
+            }
+            Ok(resp) => {
+                log::warn!(
+                    "webhook {} attempt {}/{}: http {}",
+                    ev.event,
+                    attempt + 1,
+                    attempts.max(1),
+                    resp.status
+                );
+            }
+            Err(e) => {
+                log::warn!("webhook {} attempt {}/{}: {e}", ev.event, attempt + 1, attempts.max(1));
             }
         }
-        if !delivered {
-            log::error!("webhook {} dropped after {} attempts", ev.event, attempts.max(1));
-        }
+    }
+    if !delivered {
+        log::error!("webhook {} dropped after {} attempts", ev.event, attempts.max(1));
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ilink::testutil::FakeTransport;
+    use crate::ilink::testutil::{FakeTransport, RecordedRequest};
         use std::time::Instant;
+    use bytes::Bytes;
 
     fn dispatcher(
         fake: &Arc<FakeTransport>,
@@ -294,8 +421,162 @@ mod tests {
         wait_for_requests(&fake, 2).await;
         tokio::time::sleep(Duration::from_millis(30)).await;
         assert_eq!(fake.request_count(), 2, "stranger's message.received was gated");
-        assert_eq!(fake.request(0).header("x-wb-event"), Some("session.expired"));
-        assert_eq!(fake.request(1).header("x-wb-event"), Some("message.received"));
+        // Delivery is concurrent, so only membership is asserted, not order.
+        let events: Vec<String> = (0..fake.request_count())
+            .filter_map(|i| fake.request(i).header("x-wb-event").map(str::to_string))
+            .collect();
+        assert!(events.contains(&"session.expired".to_string()), "alert fanned out: {events:?}");
+        assert!(events.contains(&"message.received".to_string()), "allowed sender fanned out: {events:?}");
+    }
+
+    /// Transport whose FIRST request parks until released — models a slow
+    /// endpoint so tests can observe head-of-line / queue behavior.
+    struct GatedTransport {
+        state: Arc<GatedState>,
+    }
+
+    struct GatedState {
+        requests: std::sync::Mutex<Vec<RecordedRequest>>,
+        first_seen: Notify,
+        release: Notify,
+    }
+
+    impl GatedTransport {
+        fn new() -> Self {
+            Self {
+                state: Arc::new(GatedState {
+                    requests: std::sync::Mutex::new(Vec::new()),
+                    first_seen: Notify::new(),
+                    release: Notify::new(),
+                }),
+            }
+        }
+
+        fn release(&self) {
+            self.state.release.notify_one();
+        }
+
+        fn count(&self) -> usize {
+            self.state.requests.lock().unwrap().len()
+        }
+
+        fn events(&self) -> Vec<String> {
+            (0..self.count())
+                .filter_map(|i| {
+                    self.state.requests.lock().unwrap()[i]
+                        .header("x-wb-event")
+                        .map(str::to_string)
+                })
+                .collect()
+        }
+    }
+
+    impl Transport for GatedTransport {
+        fn request(
+            &self,
+            method: http::Method,
+            url: &str,
+            headers: &[(String, String)],
+            body: Option<Bytes>,
+            _timeout: std::time::Duration,
+            _max_body: Option<usize>,
+        ) -> futures_util::future::BoxFuture<'_, Result<crate::net::client::HttpResponse, crate::net::client::NetError>> {
+            let n = {
+                let mut reqs = self.state.requests.lock().unwrap();
+                reqs.push(RecordedRequest {
+                    method: method.to_string(),
+                    url: url.to_string(),
+                    headers: headers.to_vec(),
+                    body: body.as_deref().map(<[u8]>::to_vec),
+                    timeout: _timeout,
+                    sent_at: std::time::Instant::now(),
+                });
+                reqs.len() - 1
+            };
+            let state = self.state.clone();
+            Box::pin(async move {
+                if n == 0 {
+                    state.first_seen.notify_one();
+                    state.release.notified().await;
+                }
+                Ok(crate::net::client::HttpResponse {
+                    status: 200,
+                    headers: vec![("content-type".into(), "application/json".into())],
+                    body: Bytes::from_static(b"{\"ok\":true}"),
+                })
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn slow_endpoint_does_not_delay_subsequent_events() {
+        let gated = Arc::new(GatedTransport::new());
+        let (d, _h) = WebhookDispatcher::start_bounded(
+            gated.clone(),
+            Some("http://127.0.0.1:9123/hook".into()),
+            "s".into(),
+            Arc::new(Vec::new()),
+            Duration::ZERO,
+            1,
+            4, // in-flight cap ≥ 2: a blocked delivery leaves room for others
+            8,
+        );
+        d.emit("first.slow", None, serde_json::json!({}));
+        // Wait until the slow request is in flight.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while gated.count() == 0 {
+            assert!(Instant::now() < deadline, "first request never started");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // The second event must be delivered while the first is stuck.
+        d.emit("second.fast", None, serde_json::json!({}));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while gated.count() < 2 {
+            assert!(Instant::now() < deadline, "second event was head-of-line blocked");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(gated.events(), vec!["first.slow", "second.fast"]);
+        gated.release();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(gated.count(), 2, "no retry storm after release");
+    }
+
+    #[tokio::test]
+    async fn queue_overflow_drops_the_oldest_with_log() {
+        let gated = Arc::new(GatedTransport::new());
+        // Queue cap 1 + in-flight 1: e1 blocks in flight, e2 queues, e3
+        // overflows → e2 (oldest queued) is dropped and e3 is delivered.
+        let (d, _h) = WebhookDispatcher::start_bounded(
+            gated.clone(),
+            Some("http://127.0.0.1:9123/hook".into()),
+            "s".into(),
+            Arc::new(Vec::new()),
+            Duration::ZERO,
+            1,
+            1, // queue cap
+            1, // in-flight cap
+        );
+        d.emit("keep.first", None, serde_json::json!({}));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while gated.count() == 0 {
+            assert!(Instant::now() < deadline, "first request never started");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        d.emit("drop.oldest", None, serde_json::json!({})); // queued
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        d.emit("keep.third", None, serde_json::json!({})); // overflows → drops drop.oldest
+        gated.release();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while gated.count() < 2 {
+            assert!(Instant::now() < deadline, "third event never delivered");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let events = gated.events();
+        assert!(events.contains(&"keep.first".to_string()));
+        assert!(events.contains(&"keep.third".to_string()), "{events:?}");
+        assert!(!events.contains(&"drop.oldest".to_string()), "oldest queued event dropped: {events:?}");
+        assert_eq!(gated.count(), 2, "exactly the kept pair was delivered");
     }
 
     #[test]
