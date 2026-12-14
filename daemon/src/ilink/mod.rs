@@ -5,6 +5,7 @@
 pub mod errors;
 pub mod login;
 pub mod media;
+pub mod notify;
 pub mod poll;
 pub mod send;
 pub mod types;

@@ -282,6 +282,13 @@ impl Engine {
     /// stops (stale session with retry disabled), or the poll channel
     /// closes.
     pub async fn run(self: Arc<Self>, shutdown: watch::Receiver<bool>) {
+        // §Protocol lifecycle: notifystart when polling begins, notifystop
+        // when it ends (corespeed protocol.md:246-249; openclaw
+        // api.ts:662-687). Best-effort — failures are logged, never fatal.
+        match crate::ilink::notify::lifecycle_notify(&*self.transport, &self.headers, true).await {
+            Ok(()) => log::debug!("notifystart ok"),
+            Err(e) => log::warn!("notifystart failed (non-fatal): {e}"),
+        }
         let (tx, mut rx) = mpsc::unbounded_channel::<PollEvent>();
         let poller = Poller::new(
             self.transport.clone(),
@@ -330,6 +337,10 @@ impl Engine {
             self.handle_poll_event(event).await;
         }
         let _ = poller_task.await;
+        match crate::ilink::notify::lifecycle_notify(&*self.transport, &self.headers, false).await {
+            Ok(()) => log::debug!("notifystop ok"),
+            Err(e) => log::warn!("notifystop failed (non-fatal): {e}"),
+        }
     }
 
     /// One TTL sweep pass; fans a delivery event out only when entries
@@ -1172,6 +1183,7 @@ mod tests {
         let fx = fixture("poller", true);
         let _events = fx.engine.subscribe();
         // Round 1: a user message + a fresh cursor; round 2+: empty.
+        fx.ilink.push(json_resp(serde_json::json!({"ret": 0}))); // notifystart
         fx.ilink.push(json_resp(serde_json::json!({
             "ret": 0,
             "get_updates_buf": "cursor-1",
@@ -1184,6 +1196,11 @@ mod tests {
                 "context_token": "ctx-9",
             }],
         })));
+        // Keep the script fed while the poller re-polls until shutdown; the
+        // last one serves notifystop on unwind.
+        for _ in 0..6 {
+            fx.ilink.push(json_resp(serde_json::json!({"ret": 0})));
+        }
         let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
         let engine = fx.engine.clone();
         let run_task = tokio::spawn(async move { engine.run(shutdown_rx.clone()).await });
@@ -1199,7 +1216,8 @@ mod tests {
         // Cursor advanced and persisted (write-through on change).
         assert_eq!(fx.engine.cursor.get(), "cursor-1");
 
-        // Shutdown stops the loop promptly.
+        // Shutdown stops the loop promptly; the fed rounds cover polls +
+        // notifystop on unwind.
         let _ = shutdown_tx.send(true);
         let _ = run_task.await;
         let _ = std::fs::remove_dir_all(&fx.dir);
@@ -1209,7 +1227,10 @@ mod tests {
     async fn session_expired_fans_out_and_stops_when_retry_disabled() {
         let fx = fixture("stale", true);
         let mut events = fx.engine.subscribe();
+        fx.ilink.push(json_resp(serde_json::json!({"ret": 0}))); // notifystart
         fx.ilink.push(json_resp(serde_json::json!({"ret": -14, "errmsg": "session expired"})));
+        // Serves the notifystop issued when the run loop exits on -14.
+        fx.ilink.push(json_resp(serde_json::json!({"ret": 0})));
         let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
         let engine = fx.engine.clone();
         let run_task = tokio::spawn(async move { engine.run(shutdown_rx.clone()).await });
@@ -1641,6 +1662,7 @@ mod tests {
         // and the engine must still consume the next batch.
         let fx = fixture_with("retry", true, &[], Duration::from_millis(150));
         let mut events = fx.engine.subscribe();
+        fx.ilink.push(json_resp(serde_json::json!({"ret": 0}))); // notifystart
         fx.ilink.push(json_resp(serde_json::json!({
             "ret": -14, "errmsg": "session expired",
         })));
@@ -1654,6 +1676,10 @@ mod tests {
                 "item_list": [{"type": 1, "text_item": {"text": "back online"}}],
             }],
         })));
+        // Feed the post-recovery poll rounds + notifystop until shutdown.
+        for _ in 0..6 {
+            fx.ilink.push(json_resp(serde_json::json!({"ret": 0})));
+        }
         let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
         let engine = fx.engine.clone();
         let run_task = tokio::spawn(async move { engine.run(shutdown_rx.clone()).await });
@@ -1668,6 +1694,9 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         let _ = shutdown_tx.send(true);
+        // Serves the notifystop issued on unwind (script may otherwise run
+        // dry if the poller already consumed the batch).
+        fx.ilink.push(json_resp(serde_json::json!({"ret": 0})));
         let _ = run_task.await;
         let _ = std::fs::remove_dir_all(&fx.dir);
     }
