@@ -224,6 +224,9 @@ impl Config {
                 self.stale_retry_hours.saturating_mul(3600),
             ),
             pending_ttl_hours: self.pending_ttl_hours,
+            text_chunk_limit: self.text_chunk_limit,
+            flush_budget: crate::engine::EngineOptions::default().flush_budget,
+            sweep_interval: crate::engine::EngineOptions::default().sweep_interval,
         }
     }
 

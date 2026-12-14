@@ -186,6 +186,13 @@ fn bus_to_event(ev: &Event, account_id: &str, next_id: u64) -> Option<StoredEven
                 "count": count,
             }),
         }),
+        Event::DeliverySwept { count } => Some(StoredEvent {
+            id: next_id,
+            name: "delivery.swept",
+            data: serde_json::json!({
+                "count": count,
+            }),
+        }),
         Event::SessionExpired => Some(StoredEvent {
             id: next_id,
             name: "session.expired",

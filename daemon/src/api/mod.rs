@@ -7,6 +7,7 @@
 pub mod auth;
 pub mod media;
 pub mod qr;
+pub mod send;
 pub mod sse;
 pub mod status;
 
@@ -144,6 +145,11 @@ pub fn router(state: SharedState) -> Router {
         .route("/qr/status", get(qr::status))
         .route("/qr/verify", post(qr::verify))
         .route("/logout", post(qr::logout))
+        .route("/send", post(send::send))
+        .route("/send/{kind}", post(send::send_media))
+        .route("/send/voice", post(send::voice_dropped))
+        .route("/typing", post(send::typing))
+        .route("/pull", post(send::pull))
         // Unknown /api/v1 paths still answer with the JSON envelope — and
         // keep the router non-empty so the auth layer actually runs.
         .fallback(|| async { err_resp(StatusCode::NOT_FOUND, "not found") })

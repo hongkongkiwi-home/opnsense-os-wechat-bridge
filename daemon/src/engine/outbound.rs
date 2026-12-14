@@ -10,7 +10,8 @@ use std::time::{Duration, Instant};
 use futures_util::future::BoxFuture;
 
 use crate::ilink::errors::IlinkError;
-use crate::ilink::send::{new_client_id, send_text, SendOutcome, TEXT_CHUNK_WARN};
+use crate::ilink::media::{outbound_item, upload_media, MediaKind};
+use crate::ilink::send::{new_client_id, send_envelope, send_text, SendOutcome, TEXT_CHUNK_WARN};
 use crate::ilink::typing::{send_typing, TypingCache, TypingState};
 use crate::net::headers::IlinkHeaders;
 use crate::store::contacts::{ContactStore, DeliveryStatus};
@@ -97,6 +98,19 @@ pub struct SendRequest<'a> {
     pub request_id: Option<&'a str>,
     /// Canonical API `allow_buffer`: false turns a Buffer decision into
     /// [`SendResponse::Refused`] (HTTP 400 in Phase 3) instead of queuing.
+    pub allow_buffer: bool,
+}
+
+/// One outbound media item for [`Engine::send_media`].
+pub struct MediaSendRequest<'a> {
+    pub to_query: &'a str,
+    /// Who is sending: "api", "compat", … (idempotency fingerprint domain).
+    pub source: &'a str,
+    pub kind: MediaKind,
+    /// Plaintext bytes (encrypted by the upload pipeline).
+    pub data: &'a [u8],
+    pub file_name: Option<&'a str>,
+    pub request_id: Option<&'a str>,
     pub allow_buffer: bool,
 }
 
@@ -316,6 +330,177 @@ impl Engine {
                         // Audit + stage already handled by the gate.
                         SendResponse::Failed { error: e.to_string() }
                     }
+                }
+            }
+        }
+    }
+
+    /// The outbound path for one media item (§Task 3.3 `POST
+    /// /api/v1/send/image|video|file`): same gate, single-flight,
+    /// idempotency and fan-out as [`Self::send_text`], with the CDN upload
+    /// pipeline in place of chunked text. Warn decisions still count the
+    /// send (no footer text is appended to binary payloads). Buffer
+    /// decisions queue a metadata entry — flushing media pendings is not
+    /// implemented yet, so buffered media rides the 168 h media TTL.
+    pub async fn send_media(self: &Arc<Self>, req: MediaSendRequest<'_>) -> SendResponse {
+        let user_id = match self.contacts.find_to(req.to_query) {
+            Ok(user_id) => user_id,
+            Err(e) => return SendResponse::Failed { error: e },
+        };
+        let kind_word = match req.kind {
+            MediaKind::Image => "image",
+            MediaKind::Video => "video",
+            MediaKind::File => "file",
+            MediaKind::Voice => "voice",
+        };
+        let fp = fingerprint(
+            &user_id,
+            &format!(
+                "{kind_word}:{}:{}",
+                req.file_name.unwrap_or(""),
+                crate::ilink::media::hex_md5(req.data)
+            ),
+            req.source,
+        );
+        // Same fast path + authoritative claim as text (§Task 2.4).
+        if let Some(request_id) = req.request_id {
+            match self.gate.check_request_id(request_id, &fp) {
+                IdemCheck::Replay(r) => {
+                    return SendResponse::Replayed {
+                        stage: r.stage,
+                        buffered: r.buffered,
+                    };
+                }
+                IdemCheck::Conflict => return SendResponse::IdempotencyConflict,
+                IdemCheck::First => {}
+            }
+        }
+        let contact_lock = self.single_flight.lock_for(&user_id);
+        let _guard = contact_lock.lock().await;
+        if let Some(request_id) = req.request_id {
+            match self.gate.claim_request_id(request_id, &fp) {
+                IdemCheck::Replay(r) => {
+                    return SendResponse::Replayed {
+                        stage: r.stage,
+                        buffered: r.buffered,
+                    };
+                }
+                IdemCheck::Conflict => return SendResponse::IdempotencyConflict,
+                IdemCheck::First => {}
+            }
+        }
+        match self.gate.reserve(&user_id) {
+            Decision::Buffer { reason } => {
+                if !req.allow_buffer {
+                    if let Some(request_id) = req.request_id {
+                        self.gate
+                            .record_request_id(request_id, &fp, DeliveryStage::Discarded, false);
+                    }
+                    return SendResponse::Refused { blocked_reason: reason };
+                }
+                let payload = serde_json::json!({
+                    "file_name": req.file_name,
+                    "size": req.data.len(),
+                    "note": "media buffered; media flush is not supported yet",
+                });
+                let entry = match self.gate.buffer(
+                    &user_id,
+                    kind_word,
+                    payload,
+                    req.source,
+                    reason,
+                    req.request_id,
+                    Some(&fp),
+                    false,
+                ) {
+                    Ok(entry) => entry,
+                    Err(e) => return SendResponse::Failed { error: e.to_string() },
+                };
+                let stage = DeliveryStage::Buffered { entry_id: entry.id.clone() };
+                if let Some(request_id) = req.request_id {
+                    self.gate.record_request_id(request_id, &fp, stage, true);
+                }
+                let _ = self.bus.send(Event::DeliveryBuffered {
+                    to: user_id.clone(),
+                    entry_id: entry.id.clone(),
+                });
+                self.webhook.emit(
+                    "delivery.buffered",
+                    None,
+                    serde_json::json!({
+                        "event": "delivery.buffered",
+                        "account_id": self.account_id,
+                        "to": user_id,
+                        "entry_id": entry.id,
+                        "blocked_reason": reason,
+                        "timestamp": crate::store::unix_now(),
+                    }),
+                );
+                SendResponse::Buffered {
+                    entry_id: entry.id,
+                    blocked_reason: reason,
+                }
+            }
+            decision @ (Decision::Allow | Decision::Warn) => {
+                let status = if decision == Decision::Warn {
+                    DeliveryStatus::Warned
+                } else {
+                    DeliveryStatus::Normal
+                };
+                let ctx_token = self.contacts.get(&user_id).and_then(|c| c.last_context_token);
+                let client_id = new_client_id();
+                self.spacing.wait().await;
+                // Upload → outbound item → sendmessage; any stage fails the
+                // send (the gate records the failure, never the counter).
+                let outcome = match upload_media(
+                    &*self.transport,
+                    &self.headers,
+                    &self.session.cdn_base_url,
+                    &user_id,
+                    req.kind,
+                    req.data,
+                )
+                .await
+                {
+                    Ok(upload) => match outbound_item(&upload, req.kind, req.file_name, None) {
+                        Ok(item) => {
+                            send_envelope(
+                                &*self.transport,
+                                &self.headers,
+                                &user_id,
+                                vec![item],
+                                ctx_token.as_deref(),
+                                &client_id,
+                            )
+                            .await
+                        }
+                        Err(e) => SendOutcome::Failed(e),
+                    },
+                    Err(e) => SendOutcome::Failed(e),
+                };
+                let stage = self.gate.register_send_result(&user_id, None, status, &outcome);
+                if let Some(request_id) = req.request_id {
+                    self.gate.record_request_id(request_id, &fp, stage.clone(), false);
+                }
+                match &outcome {
+                    SendOutcome::Sent { message_id, .. } => {
+                        let delivery_key = req
+                            .request_id
+                            .map(str::to_string)
+                            .unwrap_or_else(|| format!("out-{message_id}"));
+                        self.await_echo(*message_id, delivery_key.clone());
+                        self.gate.record_stage(&delivery_key, stage.clone());
+                        self.fan_out_message_sent(&user_id, Some(*message_id), stage.clone());
+                        SendResponse::Direct {
+                            message_id: *message_id,
+                            stage,
+                        }
+                    }
+                    SendOutcome::Uncertain { .. } => {
+                        self.fan_out_message_sent(&user_id, None, stage.clone());
+                        SendResponse::AcceptedUnconfirmed
+                    }
+                    SendOutcome::Failed(e) => SendResponse::Failed { error: e.to_string() },
                 }
             }
         }

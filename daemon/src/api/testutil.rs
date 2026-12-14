@@ -83,6 +83,70 @@ pub async fn spawn_app(state: SharedState) -> SocketAddr {
     addr
 }
 
+/// A minimal confirmed session for engine installs in tests.
+pub fn test_session(account: &str) -> crate::store::session::Session {
+    crate::store::session::Session {
+        account_id: account.into(),
+        ilink_user_id: account.into(),
+        ilink_bot_id: "bot-1".into(),
+        token: "tok".into(),
+        base_url: crate::config::DEFAULT_ILINK_BASE_URL.into(),
+        cdn_base_url: crate::config::DEFAULT_ILINK_CDN_BASE_URL.into(),
+        created_at: crate::store::unix_now(),
+        last_refresh_at: crate::store::unix_now(),
+        last_poll_at: None,
+        spam_ticket: None,
+    }
+}
+
+/// Fast engine options for tests: no spacing, no sweeper.
+pub fn fast_engine_opts() -> crate::engine::EngineOptions {
+    crate::engine::EngineOptions {
+        auto_flush: true,
+        send_spacing: Duration::ZERO,
+        stale_retry: Duration::from_secs(1),
+        pending_ttl_hours: 72,
+        text_chunk_limit: 4000,
+        flush_budget: 20,
+        sweep_interval: Duration::ZERO,
+    }
+}
+
+/// Build an engine from the state's transport/webhook (stores under the
+/// test data dir).
+pub fn build_engine(
+    state: &SharedState,
+    account: &str,
+) -> Arc<crate::engine::Engine> {
+    let session = test_session(account);
+    crate::engine::Engine::new(
+        &state.cfg.data_dir,
+        &session,
+        fast_engine_opts(),
+        state.transport.clone(),
+        state.webhook.clone(),
+    )
+    .expect("engine")
+}
+
+/// Install an engine WITHOUT spawning the poll loop (no background getupdates
+/// consumer racing the scripted responses). The poll loop's watch channel is
+/// still minted so logout/poll_running behave.
+pub fn set_engine(state: &SharedState, engine: Arc<crate::engine::Engine>) {
+    let (tx, _rx) = tokio::sync::watch::channel(false);
+    *super::lock_or_recover(&state.poll_ctl) = Some(tx);
+    *super::lock_or_recover(&state.engine) = Some(engine.clone());
+    state.sse.set_journal(engine.journal.clone());
+}
+
+/// Full install (poll loop + sse pump) — only for tests whose fake loops a
+/// getupdates tail (qr lifecycle). qr.rs tests call [`AppState::install_engine`]
+/// directly; kept here for symmetry with [`set_engine`].
+#[allow(dead_code)]
+pub fn install_engine(state: &SharedState, engine: Arc<crate::engine::Engine>) {
+    state.install_engine(engine);
+}
+
 /// Thin HTTP client over the crate transport for endpoint tests.
 pub struct TestClient {
     addr: SocketAddr,
