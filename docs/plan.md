@@ -1026,6 +1026,8 @@ tool names ever reach it.
   template reload + service restart; `read_logs.sh`: syslog tail), Syslog filter, `+TARGETS` (`wechatbridge:/etc/rc.conf.d/wechatbridge`),
   Jinja template writing `whatsappbridge_enable` → `wechatbridge_enable` env line, version JSON,
   widget JS + Metadata XML (status: logged-in, contacts, pending count).
+- Review note: the shipped index.volt has no events feed (status + last_poll_age instead); the
+  SSE events feed stays API-only (`/api/v1/events`).
 - PHP substitution map: `WhatsappBridge`→`WechatBridge`, `whatsappbridge`→`wechatbridge`,
   `whatsapp-bridge`→`wechat-bridge`, `WhatsApp`→`WeChat`, port `9510`→`9511`,
   `WHATSAPP_`→`WECHAT_`.

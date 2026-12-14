@@ -182,7 +182,15 @@ $(document).ready(function () {
     });
 
     $('#btn-wx-save').click(function () {
-        saveFormToEndpoint('/api/wechatbridge/general/set', 'frm_general_settings', function () {
+        saveFormToEndpoint('/api/wechatbridge/general/set', 'frm_general_settings', function (data) {
+            // The set action reports result:'saved' only on success; a
+            // validation failure carries 'error' + validations — surface
+            // those instead of a false success toast.
+            if (!data || data.result !== 'saved') {
+                var errs = (data && data.validations) ? Object.values(data.validations).join('; ') : '';
+                showMsg(errs ? 'Save failed: ' + errs : ((data && data.error) || 'Save failed.'), 'danger');
+                return;
+            }
             ajaxCall('/api/wechatbridge/service/reconfigure', {}, function () {
                 showMsg('Settings saved and daemon reconfigured.', 'success');
                 loadStatus();
@@ -241,7 +249,9 @@ $(document).ready(function () {
         if (!text) { showMsg('Notification text is required.', 'warning'); return; }
         ajaxCall('/api/wechatbridge/service/notify', { text: text }, function (data) {
             if (data && data.ok === false) { showMsg(data.error || 'Notify failed.', 'danger'); return; }
-            showMsg('Notification sent' + (data && data.to ? ' to ' + data.to : '') + '.', 'success');
+            // `target` is the resolved recipient when the daemon reports one;
+            // otherwise the plain confirmation stands alone.
+            showMsg('Notification sent' + (data && data.target ? ' to ' + data.target : '') + '.', 'success');
             $('#wx-notify-text').val('');
         });
     });

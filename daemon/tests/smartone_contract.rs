@@ -222,6 +222,70 @@ async fn buffered_send_is_http_200_with_quota_10() {
 }
 
 #[tokio::test]
+async fn contacts_shape_is_frozen() {
+    // Doc claim (docs/integration-smartone.md: GET /api/v1/contacts is the
+    // GUI target picker) — freeze the exact top-level and per-contact key
+    // sets so added/removed fields fail here first.
+    let (_state, dir, _fake, client) = contract_app("contacts").await;
+    let r = client
+        .get("/api/v1/contacts", Some(CONTRACT_TOKEN))
+        .await;
+    assert_eq!(r.status, 200);
+    assert_eq!(r.header("content-type"), Some("application/json"));
+    let b = r.json();
+    assert_keys(&b, &["ok", "contacts"]);
+    let list = b["contacts"].as_array().expect("contacts array");
+    assert_eq!(list.len(), 1, "Alice seeded: {b}");
+    assert_keys(
+        &list[0],
+        &[
+            "user_id",
+            "name",
+            "remark",
+            "last_inbound_at",
+            "context_token_at",
+            "can_proactive",
+            "consecutive_sends",
+            "delivery_status",
+            "muted_until",
+            "pending_session_id",
+        ],
+    );
+    assert_eq!(list[0]["user_id"], "user-1");
+    assert_eq!(list[0]["name"], "Alice");
+    assert_eq!(list[0]["can_proactive"], true, "fresh ctx-tok → proactive ok");
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[tokio::test]
+async fn send_allow_buffer_false_blocked_is_http_400() {
+    // Doc claim: "Blocked with `allow_buffer=false`: HTTP 400." Freeze the
+    // 400 envelope smartone must expect when the burst cap hits with
+    // buffering refused.
+    let (state, dir, _fake, client) = contract_app("no-buffer").await;
+    state
+        .engine()
+        .expect("engine")
+        .contacts
+        .record_sends("user-1", wechatbridge_daemon::store::contacts::DeliveryStatus::Normal, 10)
+        .expect("prime counter");
+    let r = client
+        .post_json(
+            "/api/v1/send",
+            Some(CONTRACT_TOKEN),
+            json!({"to": "Alice", "text": "burst 13", "allow_buffer": false}),
+        )
+        .await;
+    assert_eq!(r.status, 400);
+    let b = r.json();
+    assert_keys(&b, &["ok", "error", "blocked_reason"]);
+    assert_eq!(b["ok"], false);
+    assert_eq!(b["blocked_reason"], "quota_10");
+    assert!(b["error"].as_str().expect("error string").contains("allow_buffer=false"));
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[tokio::test]
 async fn pull_flushes_buffered_and_messages_replay_shape() {
     let (state, dir, fake, client) = contract_app("pull").await;
     // Buffer one message (limit hit); the flush test below covers the

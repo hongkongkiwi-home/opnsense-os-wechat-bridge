@@ -36,6 +36,7 @@ const injectStyles = () => {
 const humanAge = (secs) => {
     if (secs == null) return '—';
     if (secs < 60) return Math.round(secs) + 's';
+    if (secs < 3600) return Math.round(secs / 60) + 'm';
     if (secs < 86400) return Math.round(secs / 3600) + 'h';
     return Math.round(secs / 86400) + 'd';
 };

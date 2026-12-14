@@ -101,8 +101,8 @@
         </pending_ttl_hours>
         <notify_target type="TextField">
             <Required>N</Required>
-            <Mask>/^[A-Za-z0-9_@.\-]{0,64}$/</Mask>
-            <ValidationMessage>Notify target must be a WeChat contact name or user ID.</ValidationMessage>
+            <Mask>/^[A-Za-z0-9_@.\- ]{0,64}$/</Mask>
+            <ValidationMessage>Notify target must be a WeChat contact name or user ID (letters, digits, spaces and _ @ . -).</ValidationMessage>
         </notify_target>
         <mcp_enabled type="BooleanField">
             <Default>0</Default>
