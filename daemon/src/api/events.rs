@@ -1,5 +1,7 @@
-//! `GET /api/v1/events` — SSE (§Canonical API): `id:` = journal seq,
-//! `Last-Event-ID` replay from the ring + journal, 15 s `: keepalive`.
+//! `GET /api/v1/events` — SSE (§Canonical API): `id:` = journal seq
+//! (`message.received` only — every other event is live-only without an
+//! id line), `Last-Event-ID` replay from the ring + journal, 15 s
+//! `: keepalive`.
 //! Events: message.received, message.sent, login, logout, session.expired,
 //! delivery.buffered, delivery.flushed (delivery.swept rides along).
 
@@ -42,13 +44,15 @@ pub async fn events(
         .or(q.last_event_id)
         .unwrap_or(0);
     // Subscribe BEFORE replaying so nothing is missed; the overlap window
-    // (events between subscribe and the ring snapshot) is deduped by id.
+    // (events between subscribe and the ring snapshot) is deduped: live
+    // journal events with `id <= last` were already replayed, live-only
+    // events (no id) always pass.
     let rx = state.sse.subscribe();
     let replay = state.sse.replay(last_event_id);
     let last = last_event_id;
     let live = BroadcastStream::new(rx)
         .filter_map(|res| async move { res.ok() })
-        .filter(move |ev: &StoredEvent| futures_util::future::ready(ev.id > last));
+        .filter(move |ev: &StoredEvent| futures_util::future::ready(live_passes(ev, last)));
     let stream = futures_util::stream::iter(replay.into_iter().map(to_sse_event))
         .chain(live.map(to_sse_event));
     Sse::new(stream)
@@ -60,9 +64,49 @@ pub async fn events(
         .into_response()
 }
 
+/// Live/replay overlap dedupe: the replay stream carries journal events up
+/// to the subscribe instant, so a live `message.received` with
+/// `id <= last_replayed` is a duplicate; live-only events (`id: None`) have
+/// no replay source and always pass.
+fn live_passes(ev: &StoredEvent, last_replayed: u64) -> bool {
+    match ev.id {
+        Some(id) => id > last_replayed,
+        None => true,
+    }
+}
+
 fn to_sse_event(stored: StoredEvent) -> Result<Event, Infallible> {
-    Ok(Event::default()
-        .event(stored.name)
-        .id(stored.id.to_string())
-        .data(stored.data.to_string()))
+    let mut event = Event::default().event(stored.name);
+    if let Some(id) = stored.id {
+        event = event.id(id.to_string());
+    }
+    Ok(event.data(stored.data.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ev(id: Option<u64>, name: &'static str) -> StoredEvent {
+        StoredEvent { id, name, data: serde_json::json!({}) }
+    }
+
+    #[test]
+    fn live_filter_dedupes_replayed_ids_and_keeps_idless_events() {
+        // Journal events at or below the replay cursor are duplicates.
+        assert!(!live_passes(&ev(Some(3), "message.received"), 3));
+        assert!(!live_passes(&ev(Some(2), "message.received"), 3));
+        // Newer journal events pass.
+        assert!(live_passes(&ev(Some(4), "message.received"), 3));
+        // Live-only events (login, message.sent, replay.truncated, …) have
+        // no replay source — they must never be dropped by the cursor.
+        assert!(live_passes(&ev(None, "login"), 3));
+        assert!(live_passes(&ev(None, "message.sent"), 0));
+        // The publish-between-subscribe-and-replay window: replay covers
+        // ids <= last, the filter suppresses exactly those.
+        let last = 5;
+        for id in 1..=7 {
+            assert_eq!(live_passes(&ev(Some(id), "message.received"), last), id > last);
+        }
+    }
 }

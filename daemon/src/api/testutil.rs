@@ -178,7 +178,10 @@ pub fn set_engine(state: &SharedState, engine: Arc<crate::engine::Engine>) {
     *super::lock_or_recover(&state.poll_ctl) = Some(tx);
     *super::lock_or_recover(&state.engine) = Some(engine.clone());
     state.sse.set_journal(engine.journal.clone());
-    tokio::spawn(super::sse::pump(engine, state.sse.clone(), rx));
+    // Subscribe before spawning (see AppState::install_engine) so events
+    // emitted right after install are buffered, not lost.
+    let bus_rx = engine.subscribe();
+    tokio::spawn(super::sse::pump(engine, state.sse.clone(), bus_rx, rx));
 }
 
 /// Full install (poll loop + sse pump) — only for tests whose fake loops a
@@ -187,6 +190,47 @@ pub fn set_engine(state: &SharedState, engine: Arc<crate::engine::Engine>) {
 #[allow(dead_code)]
 pub fn install_engine(state: &SharedState, engine: Arc<crate::engine::Engine>) {
     state.install_engine(engine);
+}
+
+/// Raw HTTP/1.1 SSE reader (endpoint tests): sends the GET, accumulates
+/// bytes for `read_for`, returns the SSE frames (event:/id:/data: blocks).
+pub async fn read_sse(
+    addr: std::net::SocketAddr,
+    path_and_query: String,
+    headers: Vec<(String, String)>,
+    read_for: std::time::Duration,
+) -> Vec<String> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut stream = tokio::net::TcpStream::connect(addr).await.expect("connect");
+    let mut req = format!(
+        "GET {} HTTP/1.1\r\nHost: test\r\naccept: text/event-stream\r\n",
+        path_and_query
+    );
+    for (k, v) in &headers {
+        req.push_str(&format!("{k}: {v}\r\n"));
+    }
+    req.push_str("\r\n");
+    stream.write_all(req.as_bytes()).await.expect("write");
+    let deadline = tokio::time::Instant::now() + read_for;
+    let mut buf = Vec::new();
+    loop {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let mut chunk = [0u8; 8192];
+        match tokio::time::timeout(deadline - now, stream.read(&mut chunk)).await {
+            Ok(Ok(0)) => break,
+            Ok(Ok(n)) => buf.extend_from_slice(&chunk[..n]),
+            Ok(Err(_)) => break,
+            Err(_) => break, // read timeout = deadline reached
+        }
+    }
+    let text = String::from_utf8_lossy(&buf);
+    text.split("\n\n")
+        .filter(|f| f.contains("event:") || f.contains("data:"))
+        .map(str::to_string)
+        .collect()
 }
 
 /// Thin HTTP client over the crate transport for endpoint tests.

@@ -210,7 +210,8 @@ pub struct DeliveryQuery {
 #[cfg(test)]
 mod messages_tests {
     use super::super::testutil::{
-        build_engine, journal_append, set_engine, spawn_app, test_state, TestClient, TEST_TOKEN,
+        build_engine, journal_append, read_sse, set_engine, spawn_app, test_state, TestClient,
+        TEST_TOKEN,
     };
     use serde_json::json;
 
@@ -428,53 +429,16 @@ mod messages_tests {
 
     // ---- SSE ----
 
-    /// Raw HTTP/1.1 SSE reader: sends the request, accumulates bytes for
-    /// `read_for`, returns the SSE frames (event:/id:/data: blocks).
-    async fn read_sse(
-        addr: std::net::SocketAddr,
-        path_and_query: String,
-        headers: Vec<(String, String)>,
-        read_for: std::time::Duration,
-    ) -> Vec<String> {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let mut stream = tokio::net::TcpStream::connect(addr).await.expect("connect");
-        let mut req = format!(
-            "GET {} HTTP/1.1\r\nHost: test\r\naccept: text/event-stream\r\n",
-            path_and_query
-        );
-        for (k, v) in &headers {
-            req.push_str(&format!("{k}: {v}\r\n"));
-        }
-        req.push_str("\r\n");
-        stream.write_all(req.as_bytes()).await.expect("write");
-        let deadline = tokio::time::Instant::now() + read_for;
-        let mut buf = Vec::new();
-        loop {
-            let now = tokio::time::Instant::now();
-            if now >= deadline {
-                break;
-            }
-            let mut chunk = [0u8; 8192];
-            match tokio::time::timeout(deadline - now, stream.read(&mut chunk)).await {
-                Ok(Ok(0)) => break,
-                Ok(Ok(n)) => buf.extend_from_slice(&chunk[..n]),
-                Ok(Err(_)) => break,
-                Err(_) => break, // read timeout = deadline reached
-            }
-        }
-        let text = String::from_utf8_lossy(&buf);
-        text.split("\n\n")
-            .filter(|f| f.contains("event:") || f.contains("data:"))
-            .map(str::to_string)
-            .collect()
-    }
-
     fn frame_id(frame: &str) -> u64 {
         frame
             .lines()
             .find(|l| l.starts_with("id:"))
             .and_then(|l| l[3..].trim().parse().ok())
             .unwrap_or(0)
+    }
+
+    fn frame_has_id(frame: &str) -> bool {
+        frame.lines().any(|l| l.starts_with("id:"))
     }
 
     fn frame_event(frame: &str) -> String {
@@ -503,19 +467,21 @@ mod messages_tests {
         .await;
         assert_eq!(frames.len(), 1, "only seq 2 replays: {frames:?}");
         assert_eq!(frame_id(&frames[0]), 2);
+        assert!(frame_has_id(&frames[0]));
         assert_eq!(frame_event(&frames[0]), "message.received");
         assert!(frames[0].contains("old2"));
         std::fs::remove_dir_all(dir).ok();
     }
 
     #[tokio::test]
-    async fn sse_without_cursor_replays_all_and_streams_live() {
+    async fn sse_mixed_stream_only_journal_events_carry_ids() {
         let (state, dir, _fake) = test_state("");
         let engine = build_engine(&state, "user-9");
         set_engine(&state, engine.clone());
-        journal_append(&engine, "user-1", "stored", 5001);
+        let stored_seq = journal_append(&engine, "user-1", "stored", 5001);
         let addr = spawn_app(state.clone()).await;
-        // Connect first, then emit a live bus event.
+        // Connect first, then emit a live journal event + three live-only
+        // events around it.
         let reader = tokio::spawn(read_sse(
             addr,
             format!("/api/v1/events?token={TEST_TOKEN}"),
@@ -523,24 +489,49 @@ mod messages_tests {
             std::time::Duration::from_millis(900),
         ));
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let _ = engine.bus.send(crate::engine::Event::Login);
+        let live_seq = journal_append(&engine, "user-2", "live", 5002);
         let _ = engine.bus.send(crate::engine::Event::MessageReceived {
-            seq: journal_append(&engine, "user-2", "live", 5002),
+            seq: live_seq,
             from: "user-2".into(),
             from_name: Some("Bob".into()),
             text: Some("live".into()),
             msg_type: 1,
         });
-        // And a non-journal event (counter id).
-        let _ = engine.bus.send(crate::engine::Event::Login);
+        let _ = engine.bus.send(crate::engine::Event::MessageSent {
+            to: "user-2".into(),
+            message_id: Some(77),
+        });
+        let _ = engine.bus.send(crate::engine::Event::DeliveryBuffered {
+            to: "user-2".into(),
+            entry_id: "pe_x".into(),
+        });
         let frames = reader.await.expect("reader");
-        let ids: Vec<u64> = frames.iter().map(|f| frame_id(f)).collect();
-        assert!(ids.contains(&1), "journal replay: {frames:?}");
-        assert!(ids.contains(&2), "live message.received: {frames:?}");
-        let names: Vec<String> = frames.iter().map(|f| frame_event(f)).collect();
-        assert!(names.contains(&"login".to_string()), "{frames:?}");
-        // Replay must not duplicate the live event (dedupe by id).
-        let once: Vec<u64> = ids.iter().copied().filter(|i| *i == 2).collect();
-        assert_eq!(once.len(), 1);
+        // Exactly the message.received frames carry an id: line (the
+        // replayed stored_seq + the live live_seq). login / message.sent /
+        // delivery.buffered are live-only (no id) so the Last-Event-ID
+        // space stays journal-only.
+        let with_ids: Vec<&String> = frames.iter().filter(|f| frame_has_id(f)).collect();
+        assert_eq!(with_ids.len(), 2, "only message.received frames have ids: {frames:?}");
+        assert!(with_ids.iter().all(|f| frame_event(f) == "message.received"));
+        assert_eq!(frame_id(with_ids[0]), stored_seq);
+        assert_eq!(frame_id(with_ids[1]), live_seq);
+        assert!(frames.iter().any(|f| frame_event(f) == "login" && !frame_has_id(f)));
+        assert!(frames.iter().any(|f| frame_event(f) == "message.sent" && !frame_has_id(f)));
+        assert!(frames.iter().any(|f| frame_event(f) == "delivery.buffered" && !frame_has_id(f)));
+        // Reconnect at the stored cursor replays exactly the journal
+        // entries after it — no losses, no duplicate ids, no live-only
+        // events.
+        let replay = read_sse(
+            addr,
+            format!("/api/v1/events?token={TEST_TOKEN}&last_event_id={stored_seq}"),
+            Vec::new(),
+            std::time::Duration::from_millis(700),
+        )
+        .await;
+        let ids: Vec<u64> = replay.iter().filter(|f| frame_has_id(f)).map(|f| frame_id(f)).collect();
+        assert_eq!(ids, vec![live_seq], "dense, no losses: {replay:?}");
+        assert!(!replay.iter().any(|f| frame_event(f) != "message.received"), "{replay:?}");
         std::fs::remove_dir_all(dir).ok();
     }
 

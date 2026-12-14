@@ -221,8 +221,12 @@ async fn finalize_login(state: &SharedState, creds: &Credentials) -> Result<(), 
         state.webhook.clone(),
     )
     .map_err(|e| format!("cannot open stores: {e}"))?;
+    // Install BEFORE notify_login: install_engine subscribes the SSE pump
+    // to the engine bus, so the login event reaches connected
+    // /api/v1/events clients (notify-then-install dropped it — review
+    // finding).
+    state.install_engine(engine.clone());
     engine.notify_login();
-    state.install_engine(engine);
     Ok(())
 }
 
@@ -261,7 +265,7 @@ pub fn qr_map() -> Mutex<HashMap<String, QrEntry>> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::testutil::{spawn_app, test_state_with, TestClient, TEST_TOKEN};
+    use super::super::testutil::{read_sse, spawn_app, test_state_with, TestClient, TEST_TOKEN};
     use super::*;
     use crate::ilink::testutil::FakeTransport;
     use serde_json::json;
@@ -402,6 +406,48 @@ mod tests {
             .await;
         assert_eq!(r.status, 400);
         assert_eq!(r.json()["ok"], false);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn sse_client_connected_before_confirm_receives_login() {
+        let (state, dir, _fake) = test_state_with("", qr_fake());
+        let addr = spawn_app(state).await;
+        let client = TestClient::new(addr);
+
+        // Drive the QR flow up to "scanned" so only the confirm step is left.
+        let r = client.post_empty("/api/v1/qr/start", Some(TEST_TOKEN)).await;
+        assert_eq!(r.status, 200);
+        for expected in ["wait", "scanned", "need_verifycode"] {
+            let (status, b) = bearer_get(&client, "/api/v1/qr/status?login_id=lid-1").await;
+            assert_eq!(status, 200);
+            assert_eq!(b["status"], expected);
+        }
+
+        // The SSE client connects BEFORE the confirm request — the login
+        // event must still reach it (pump subscribes at install, before
+        // notify_login fires).
+        let reader = tokio::spawn(read_sse(
+            addr,
+            format!("/api/v1/events?token={TEST_TOKEN}"),
+            Vec::new(),
+            std::time::Duration::from_millis(1500),
+        ));
+        let r = client
+            .post_json(
+                "/api/v1/qr/verify",
+                Some(TEST_TOKEN),
+                json!({"login_id":"lid-1","verify_code":"2468"}),
+            )
+            .await;
+        assert_eq!(r.status, 200);
+        assert_eq!(r.json()["status"], "confirmed");
+
+        let frames = reader.await.expect("reader");
+        assert!(
+            frames.iter().any(|f| f.contains("event: login")),
+            "SSE client connected before confirm must receive login: {frames:?}"
+        );
         std::fs::remove_dir_all(dir).ok();
     }
 

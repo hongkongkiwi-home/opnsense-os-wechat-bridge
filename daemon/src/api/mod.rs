@@ -106,7 +106,12 @@ impl AppState {
         *lock_or_recover(&self.poll_ctl) = Some(tx);
         self.sse.set_journal(engine.journal.clone());
         tokio::spawn(engine.clone().run(rx));
-        tokio::spawn(sse::pump(engine, self.sse.clone(), pump_rx));
+        // Subscribe to the bus BEFORE spawning the pump: the receiver
+        // buffers until the pump task first polls, so a `login` emitted by
+        // the caller right after install (QR confirm flow) is delivered to
+        // connected /api/v1/events clients instead of being lost.
+        let bus_rx = engine.subscribe();
+        tokio::spawn(sse::pump(engine, self.sse.clone(), bus_rx, pump_rx));
     }
 
     /// Stop the current poller. `notify` fans the logout event out through
