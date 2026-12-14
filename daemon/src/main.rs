@@ -5,6 +5,8 @@
 
 mod config;
 #[allow(dead_code)]
+mod engine;
+#[allow(dead_code)]
 mod ilink;
 /// Wired into the engine/api from Phase 2 onward; the compiler cannot see
 /// those consumers yet.

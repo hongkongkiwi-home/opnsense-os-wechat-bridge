@@ -47,6 +47,11 @@ pub struct Config {
     pub ilink_base_url: String,
     /// iLink CDN base override (WECHAT_ILINK_CDN_BASE_URL).
     pub ilink_cdn_base_url: String,
+    /// Hours a buffered outbound message waits for a reply before the TTL
+    /// sweeper discards it (WECHAT_PENDING_TTL_HOURS, default 72; 0
+    /// disables sweeping). Time-sensitive entries expire at 24 h and media
+    /// at 168 h regardless; this knob sets the plain-text class.
+    pub pending_ttl_hours: u64,
     /// Hours to keep the poller paused after a stale session (-14) before it
     /// probes again (WECHAT_STALE_RETRY_HOURS, default 1; 0 = stop until
     /// re-login). Deviation from muse's hard-coded 1 h keep-trying.
@@ -148,6 +153,9 @@ impl Config {
             ilink_cdn_base_url: get("WECHAT_ILINK_CDN_BASE_URL", DEFAULT_ILINK_CDN_BASE_URL)
                 .trim_end_matches('/')
                 .to_string(),
+            pending_ttl_hours: get("WECHAT_PENDING_TTL_HOURS", "72")
+                .parse()
+                .map_err(|_| "invalid WECHAT_PENDING_TTL_HOURS (want hours; 0 disables)".to_string())?,
             stale_retry_hours: get("WECHAT_STALE_RETRY_HOURS", "1")
                 .parse()
                 .map_err(|_| "invalid WECHAT_STALE_RETRY_HOURS (want hours)".to_string())?,
@@ -231,6 +239,7 @@ mod tests {
             builtin_commands: false,
             ilink_base_url: DEFAULT_ILINK_BASE_URL.into(),
             ilink_cdn_base_url: DEFAULT_ILINK_CDN_BASE_URL.into(),
+            pending_ttl_hours: 72,
             stale_retry_hours: 1,
         }
     }
@@ -252,6 +261,7 @@ mod tests {
         assert_eq!(cfg.ilink_cdn_base_url, DEFAULT_ILINK_CDN_BASE_URL);
         assert!(cfg.allowed_cidrs.is_empty());
         assert!(cfg.allowed_senders.is_empty());
+        assert_eq!(cfg.pending_ttl_hours, 72);
     }
 
     #[test]
@@ -264,6 +274,7 @@ mod tests {
             ("WECHAT_BUILTIN_COMMANDS", "1"),
             ("WECHAT_MESSAGE_RETENTION", "50"),
             ("WECHAT_ALLOWED_SENDERS", "u1, u2 ,,u3"),
+            ("WECHAT_PENDING_TTL_HOURS", "24"),
             ("WECHAT_ILINK_BASE_URL", "https://example.com/"),
         ]
         .iter()
@@ -274,6 +285,7 @@ mod tests {
         assert_eq!(cfg.data_dir, PathBuf::from("/tmp/wxdata"));
         assert_eq!(cfg.log_level, "debug");
         assert!(!cfg.auto_flush);
+        assert_eq!(cfg.pending_ttl_hours, 24);
         assert!(cfg.builtin_commands);
         assert_eq!(cfg.message_retention, 50);
         assert_eq!(cfg.allowed_senders, vec!["u1", "u2", "u3"]);
