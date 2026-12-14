@@ -99,6 +99,18 @@
             <Required>Y</Required>
             <ValidationMessage>Pending TTL must be between 0 and 8760 hours (0 disables sweeping).</ValidationMessage>
         </pending_ttl_hours>
+        <stale_retry_hours type="IntegerField">
+            <Default>1</Default>
+            <MinimumValue>0</MinimumValue>
+            <MaximumValue>168</MaximumValue>
+            <Required>Y</Required>
+            <ValidationMessage>Session retry interval must be between 0 and 168 hours.</ValidationMessage>
+        </stale_retry_hours>
+        <alert_to type="TextField">
+            <Required>N</Required>
+            <Mask>/^[A-Za-z0-9_@.\- ]{0,64}$/</Mask>
+            <ValidationMessage>Session alert recipient must be a WeChat contact name or user ID.</ValidationMessage>
+        </alert_to>
         <notify_target type="TextField">
             <Required>N</Required>
             <Mask>/^[A-Za-z0-9_@.\- ]{0,64}$/</Mask>

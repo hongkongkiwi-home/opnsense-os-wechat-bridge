@@ -50,6 +50,20 @@ class ServiceController extends ApiControllerBase
         return preg_match('/^[A-Za-z0-9_@.:\-]{1,128}$/', $value) === 1;
     }
 
+    public function toolsAction(): array
+    {
+        if (!$this->request->isPost()) {
+            return ['ok' => false, 'error' => 'POST required'];
+        }
+        $operation = (string)$this->request->getPost('operation', 'string', '');
+        $payload = (string)$this->request->getPost('payload', null, '{}');
+        if (!preg_match('/^[a-z-]{1,32}$/D', $operation) || strlen($payload) > 16384 ||
+            !is_object(json_decode($payload))) {
+            return ['ok' => false, 'error' => 'Invalid tool request'];
+        }
+        return $this->runJsonAction('tools', [$operation, base64_encode($payload)]);
+    }
+
     public function reconfigureAction(): array
     {
         if (!$this->request->isPost()) {

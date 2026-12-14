@@ -70,6 +70,12 @@ Run the Rust test suite (including the forbidden C-dependency guard):
 cd daemon && cargo test
 ```
 
+Use **Tools** to browse known contacts and recent messages, look up a delivery ID, create or revoke iLink app tokens, or copy the MCP token. Contact, message and delivery views follow the default identity shown in **Overview**. Each iLink app can use one linked account or all linked accounts.
+
+In **Settings → Session recovery**, set the interval for retrying an expired session and choose the recipient for automatic session alerts. The **Notify Target** under **Messages and notifications** still controls manual and scheduled notifications. If WeChat asks for real-name verification, open the verification section next to the QR controls and follow the link before generating another QR code.
+
+Image, video and file uploads are available through the daemon API.
+
 ## Endpoint map
 
 | Scope | Routes | Auth |

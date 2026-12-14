@@ -93,6 +93,23 @@
         <help>Hours a buffered outbound message waits for a reply before it is discarded (default 72; 0 disables sweeping).</help>
     </field>
     <field>
+        <label>Session recovery</label>
+        <type>header</type>
+        <static>true</static>
+    </field>
+    <field>
+        <id>general.stale_retry_hours</id>
+        <label>Session Retry Interval (hours)</label>
+        <type>text</type>
+        <help>Wait this long before probing a stale WeChat session again. Default is 1 hour. Use 0 to stop polling when the session expires.</help>
+    </field>
+    <field>
+        <id>general.alert_to</id>
+        <label>Session Alert Recipient</label>
+        <type>text</type>
+        <help>Contact name or user ID for automatic session alerts. Leave blank to use WeChat File Transfer Assistant. Notify Target controls manual and scheduled notifications separately.</help>
+    </field>
+    <field>
         <type>header</type>
         <label>Webhooks</label>
         <static>true</static>

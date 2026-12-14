@@ -25,6 +25,10 @@ export WECHAT_SEND_SPACING_MS="{{ ns.send_spacing_ms|default('300')|trim }}"
 export WECHAT_MESSAGE_RETENTION="{{ ns.message_retention|default('500')|trim }}"
 export WECHAT_BUILTIN_COMMANDS="{{ '1' if ns.builtin_commands|default('0') == '1' else '0' }}"
 export WECHAT_PENDING_TTL_HOURS="{{ ns.pending_ttl_hours|default('72')|trim }}"
+export WECHAT_STALE_RETRY_HOURS="{{ ns.stale_retry_hours|default('1')|trim }}"
+{% if ns.alert_to|default('')|trim %}
+export WECHAT_ALERT_TO="{{ ns.alert_to|trim }}"
+{% endif %}
 {% if ns.mcp_enabled|default('0') == '1' %}
 export WECHAT_MCP_ENABLED="1"
 {% else %}

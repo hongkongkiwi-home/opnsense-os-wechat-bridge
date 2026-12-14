@@ -26,7 +26,7 @@ const QR_CTL_TIMEOUT: Duration = Duration::from_secs(45);
 
 fn ctl_timeout(sub: &str) -> Duration {
     match sub {
-        "qr-status" | "qr-verify" => QR_CTL_TIMEOUT,
+        "qr-status" | "qr-verify" | "tools" => QR_CTL_TIMEOUT,
         _ => CTL_TIMEOUT,
     }
 }
@@ -82,6 +82,20 @@ pub async fn ctl(
         Ok(cfg) => cfg,
         Err(e) => return fail(out, &e),
     };
+    if sub == "tools" && opts.get("operation").map(String::as_str) == Some("mcp-token") {
+        if !cfg.mcp_enabled {
+            return fail(out, "Enable MCP in Settings first");
+        }
+        let token = std::fs::read_to_string(cfg.data_dir.join("mcp-token"))
+            .ok()
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty());
+        return match token {
+            Some(token) => writeln!(out, "{}", json!({"ok": true, "token": token}))
+                .map_err(|e| format!("cannot write output: {e}")),
+            None => fail(out, "MCP token unavailable. Start the service and try again"),
+        };
+    }
     let token = match read_api_token(&cfg.data_dir) {
         Ok(t) => t,
         Err(e) => return fail(out, &e),
@@ -89,6 +103,10 @@ pub async fn ctl(
     let transport = HyperTls::new();
     let base = format!("http://127.0.0.1:{}", cfg.listen.port());
     let (method, path, body) = match sub.as_str() {
+        "tools" => match tool_request(&opts) {
+            Ok(request) => request,
+            Err(error) => return fail(out, &error),
+        },
         "status" => (http::Method::GET, "/api/v1/status".to_string(), None),
         "token" => {
             // No HTTP round trip: the token file IS the answer.
@@ -259,6 +277,59 @@ fn text_arg(opts: &HashMap<String, String>, sub: &str) -> Result<String, String>
         .ok_or_else(|| format!("{sub} requires --text <text> or --text-b64 <base64>"))
 }
 
+/// Translate browser actions into fixed loopback API requests.
+fn tool_request(
+    opts: &HashMap<String, String>,
+) -> Result<(http::Method, String, Option<Value>), String> {
+    use http::Method;
+    let encoded = opts.get("payload").ok_or("Missing tool payload")?;
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(encoded)
+        .map_err(|_| "Invalid tool payload")?;
+    let body: Value = serde_json::from_slice(&decoded).map_err(|_| "Invalid tool payload")?;
+    if !body.is_object() {
+        return Err("Invalid tool payload".into());
+    }
+    let field = |name| body.get(name).and_then(Value::as_str).filter(|s| !s.is_empty());
+    let operation = opts.get("operation").map(String::as_str);
+    let account = field("account_id").map(tool_component);
+    let (method, mut route, body) = match operation {
+        Some("contacts") => (Method::GET, "/contacts".into(), None),
+        Some("messages") => {
+            let mut path = "/messages?limit=50".to_string();
+            if let Some(before) = body.get("before_seq").and_then(Value::as_u64) {
+                path.push_str(&format!("&before_seq={before}"));
+            }
+            (Method::GET, path, None)
+        }
+        Some("delivery") => {
+            let id = field("id").ok_or("Enter a delivery ID")?;
+            (Method::GET, format!("/delivery?id={}", tool_component(id)), None)
+        }
+        Some("apps") => (Method::GET, "/ilink/apps".into(), None),
+        Some("app-create") => (Method::POST, "/ilink/apps".into(), Some(body)),
+        Some("app-revoke") => {
+            let name = field("name").filter(|s| crate::api::apps::valid_name(s))
+                .ok_or("Invalid iLink app name")?;
+            (Method::DELETE, format!("/ilink/apps/{name}"), None)
+        }
+        Some("verify-start") => (Method::POST, "/qr/realname".into(), Some(json!({}))),
+        Some("verify-status") => (Method::GET, "/qr/realname".into(), None),
+        _ => return Err("Unsupported tool request".into()),
+    };
+    if let Some(account) = account.filter(|_| {
+        matches!(operation, Some("contacts" | "messages" | "delivery"))
+    }) {
+        route.push(if route.contains('?') { '&' } else { '?' });
+        route.push_str(&format!("account_id={account}"));
+    }
+    Ok((method, format!("/api/v1{route}"), body))
+}
+
+fn tool_component(value: &str) -> String {
+    percent_encoding::utf8_percent_encode(value, percent_encoding::NON_ALPHANUMERIC).to_string()
+}
+
 fn encode(raw: &str) -> String {
     static CTL: &percent_encoding::AsciiSet = &percent_encoding::CONTROLS
         .add(b'&')
@@ -318,7 +389,12 @@ fn config_from_opnsense(config_path: &Path) -> Result<Config, String> {
         .get("listen_port")
         .cloned()
         .unwrap_or_else(|| "9511".to_string());
-    map.insert("WECHAT_LISTEN".into(), format!("{address}:{port}"));
+    let listen = if address.contains(':') && !address.starts_with('[') {
+        format!("[{address}]:{port}")
+    } else {
+        format!("{address}:{port}")
+    };
+    map.insert("WECHAT_LISTEN".into(), listen);
     for (tag, env) in [
         ("data_dir", "WECHAT_DATA_DIR"),
         ("log_level", "WECHAT_LOG_LEVEL"),
@@ -331,6 +407,9 @@ fn config_from_opnsense(config_path: &Path) -> Result<Config, String> {
         ("send_spacing_ms", "WECHAT_SEND_SPACING_MS"),
         ("message_retention", "WECHAT_MESSAGE_RETENTION"),
         ("notify_target", "WECHAT_NOTIFY_TARGET"),
+        ("stale_retry_hours", "WECHAT_STALE_RETRY_HOURS"),
+        ("alert_to", "WECHAT_ALERT_TO"),
+        ("mcp_enabled", "WECHAT_MCP_ENABLED"),
         ("ilink_base_url", "WECHAT_ILINK_BASE_URL"),
         ("ilink_cdn_base_url", "WECHAT_ILINK_CDN_BASE_URL"),
     ] {
@@ -524,6 +603,24 @@ mod tests {
         let mut blank: HashMap<String, String> = HashMap::new();
         blank.insert("to".to_string(), "  ".to_string());
         assert_eq!(notify_recipient(&blank, &cfg), "ops-team");
+    }
+
+    #[test]
+    fn delivery_tool_encodes_ids_and_only_allows_named_operations() {
+        let payload = json!({"id": "x&account_id=other", "account_id": "bot@im.wechat"});
+        let mut opts = HashMap::from([
+            ("operation".into(), "delivery".into()),
+            ("payload".into(), base64::engine::general_purpose::STANDARD.encode(payload.to_string())),
+        ]);
+        let (method, route, body) = tool_request(&opts).unwrap();
+        assert_eq!(method, http::Method::GET);
+        assert_eq!(
+            route,
+            "/api/v1/delivery?id=x%26account%5Fid%3Dother&account_id=bot%40im%2Ewechat"
+        );
+        assert!(body.is_none());
+        opts.insert("operation".into(), "/api/v1/logout".into());
+        assert!(tool_request(&opts).is_err());
     }
 
     #[test]

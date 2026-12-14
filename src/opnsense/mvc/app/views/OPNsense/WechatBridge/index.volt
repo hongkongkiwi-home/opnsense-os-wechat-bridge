@@ -50,6 +50,13 @@
 #wx-bridge .bridge-list { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 9px 14px; }
 #wx-bridge .bridge-list dd { margin: 0; }
 #wx-bridge .bridge-rule { border-top: 1px solid var(--line); padding-top: 16px; margin-top: 16px; }
+#wx-bridge .bridge-tool { border: 1px solid var(--line); border-radius: 5px; padding: 12px 16px; min-width: 0; }
+#wx-bridge .bridge-tool summary { cursor: pointer; font-weight: 600; }
+#wx-bridge .bridge-tool[open] > summary { margin-bottom: 12px; }
+#wx-bridge .bridge-results:not(:empty) { margin: 10px 0; }
+#wx-bridge .bridge-result { padding: 8px 0; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; }
+#wx-bridge .bridge-result p { margin: 0; white-space: pre-wrap; }
+#wx-bridge .bridge-result .bridge-row { margin-top: 6px; }
 #wx-bridge .bridge-side .bridge-hint { margin-bottom: 12px; }
 #wx-bridge .bridge-log {
     margin: 14px 0 0; max-height: 55vh; overflow: auto; white-space: pre-wrap;
@@ -96,6 +103,7 @@ $(function () {
     let tokenRequest = 0;
     let logRequest = 0, loadingLogs = false;
     let online = false;
+    let addingIdentity = false;
 
     function decode(value) {
         return htmlDecode(String(value ?? ''));
@@ -117,13 +125,14 @@ $(function () {
         }
     }
 
-    function post(button, action, payload, done) {
+    function post(button, action, payload, done, settled) {
         const $button = $(button);
         if ($button.prop('disabled')) return;
         $('#wx-action-msg').empty();
         $button.prop('disabled', true).attr('aria-busy', 'true');
         ajaxCall(api + action, payload, function (data, result) {
             $button.prop('disabled', false).removeAttr('aria-busy');
+            settled?.();
             if (result !== 'success' || !data || data.ok !== true) {
                 feedback(decode(data?.error) || 'Request failed. Check the service and try again.', 'danger');
                 return;
@@ -206,6 +215,8 @@ $(function () {
         // unlink from here). Ids come from the cached status object, never
         // from HTML attributes.
         const accounts = Array.isArray(data.accounts) ? data.accounts : [];
+        updateToolIdentity(decode(data.account_id));
+        renderAppAccounts(accounts);
         $('#wx-accounts-section').toggle(online && accounts.length > 0);
         $('#wx-accounts').html(accounts.map((a, i) => {
             const state = a.poll_running ? 'Active' : 'Idle';
@@ -229,11 +240,12 @@ $(function () {
         $('#wx-contacts').text(data.contacts ?? '—');
         $('#wx-pending').text(data.pending_total ?? '—');
         $('#wx-session-age').text(age(data.session_age_s));
-        if (linked && (loginId || generating)) resetQr();
+        if (linked && !addingIdentity && (loginId || generating)) resetQr();
         $('#btn-wx-logout').toggle(online && linked);
         $('#wx-offline').toggle(!online);
         $('#wx-service-details').toggle(online);
-        $('#wx-pair-section').toggle(online && !linked);
+        $('#wx-pair-section').toggle(online && (!linked || addingIdentity));
+        $('#wx-cancel-add').toggle(linked && addingIdentity);
         $('#wx-send-section').toggle(online && linked);
         $('#btn-wx-start').toggle(!online && !disabled);
         $('#btn-wx-stop, #btn-wx-restart').toggle(online);
@@ -351,6 +363,7 @@ $(function () {
         $('#wx-verify-panel').hide();
         $verify.val('');
         if (data.status === 'confirmed') {
+            addingIdentity = false;
             resetQr();
             feedback('WeChat account linked.', 'success');
             loadStatus();
@@ -384,6 +397,18 @@ $(function () {
         else setTimeout(() => pollQr(gen), 2000);
     }
 
+    $('#wx-add-identity').click(function () {
+        addingIdentity = true;
+        renderStatus();
+        $('#wx-pair-section')[0].scrollIntoView({block: 'start'});
+        $('#btn-wx-qr').focus();
+    });
+    $('#wx-cancel-add').click(function () {
+        addingIdentity = false;
+        resetQr();
+        renderStatus();
+        $('#wx-add-identity').focus();
+    });
     $('#btn-wx-qr').click(function () {
         $('#wx-action-msg').empty();
         resetQr('Requesting a QR code from WeChat…');
@@ -541,6 +566,7 @@ $(function () {
         const to = notify ? $('#wx-notify-target').text() : $to.val().trim();
         post('#btn-wx-send', notify ? 'notify' : 'sendText', notify ? {text} : {to, text}, function (data) {
             if ($text.val() === text) $text.val('');
+            $('#wx-check-queued').toggle(!!data.entry_id).attr('data-delivery', data.entry_id || '');
             if (data.buffered || data.delivery_stage === 'buffered') {
                 feedback('Queued for ' + to + '. Delivery is pending.', 'warning');
             } else if (data.delivery_stage === 'accepted_unconfirmed') {
@@ -568,6 +594,191 @@ $(function () {
             const pause = messages[reason];
             feedback('Messages released from the queue: ' + count + '.' + (pause ? ' ' + pause : ''), pause ? 'warning' : 'success');
             loadStatus();
+        });
+    });
+
+    function runTool(button, operation, payload, done) {
+        post(button, 'tools', {operation, payload: JSON.stringify(payload)}, done);
+    }
+
+    function renderResults(id, items, render, emptyText) {
+        const $list = $(id).empty();
+        if (!items.length) $list.text(emptyText);
+        for (const item of items) render(item, $('<div class="bridge-result">').appendTo($list));
+    }
+
+    function resultButton($row, label, handler) {
+        $('<button type="button" class="btn btn-default btn-sm">').text(label).on('click', handler).appendTo($row);
+    }
+
+    $('#wx-contacts-load').click(function () {
+        const identity = toolIdentity;
+        runTool(this, 'contacts', {account_id: identity}, data => {
+            if (identity !== toolIdentity) return;
+            renderResults('#wx-contacts-list', data.contacts || [], (contact, $row) => {
+                const id = decode(contact.user_id);
+                $('<strong>').text(decode(contact.remark || contact.name) || id).appendTo($row);
+                $('<p>').text(id + ' · ' + (contact.can_proactive ? 'Can receive messages' : 'Delivery may wait for a reply')).appendTo($row);
+                resultButton($row, 'Message', () => {
+                    $('#wx-send-mode').val('text').trigger('change');
+                    $('#wx-send-to').val(id);
+                    showTab('overview');
+                    $('#wx-send-text').focus();
+                });
+            }, 'No contacts yet. Ask a contact to message the linked bot first.');
+        });
+    });
+
+    let historyCursor = null;
+    let toolIdentity = '';
+    function updateToolIdentity(id) {
+        if (id === toolIdentity) return;
+        toolIdentity = id;
+        historyCursor = null;
+        $('#wx-history-list, #wx-contacts-list, #wx-delivery-result').empty();
+        $('#wx-history-older, #wx-check-queued').hide();
+    }
+    $('#wx-history-load, #wx-history-older').click(function () {
+        const older = this.id === 'wx-history-older';
+        if (older && historyCursor === null) return;
+        const other = older ? '#wx-history-load' : '#wx-history-older';
+        $(other).prop('disabled', true);
+        const finish = () => $(other).prop('disabled', false);
+        const operation = 'messages';
+        const identity = toolIdentity;
+        const payload = JSON.stringify({account_id: identity, before_seq: older ? historyCursor : null});
+        post(this, 'tools', {operation, payload}, data => {
+            if (identity !== toolIdentity) return;
+            const messages = data.messages || [];
+            renderResults('#wx-history-list', messages, (message, $row) => {
+                $('<strong>').text(decode(message.from_name || message.from) || 'Unknown sender').appendTo($row);
+                $('<p class="bridge-hint">').text(new Date(Number(message.ts) * 1000).toLocaleString() + ' · ' +
+                    decode(message.msg_type)).appendTo($row);
+                $('<p>').text(decode(message.text)).appendTo($row);
+            }, 'No messages on this page.');
+            historyCursor = data.has_more && messages.length ? messages[messages.length - 1].seq : null;
+            $('#wx-history-older').toggle(historyCursor !== null);
+        }, finish);
+    });
+
+    $('#wx-delivery-form').submit(function (event) {
+        event.preventDefault();
+        const id = $('#wx-delivery-id').val().trim();
+        if (!id) return;
+        $('#wx-delivery-result').empty();
+        const identity = toolIdentity;
+        runTool('#wx-delivery-load', 'delivery', {id, account_id: identity}, data => {
+            if (identity !== toolIdentity) return;
+            const labels = {direct: 'Sent directly', confirmed: 'Confirmed', accepted_unconfirmed: 'Accepted. Delivery unconfirmed.',
+                buffered: 'Queued. Waiting for delivery.', pulled: 'Released from the queue', uncertain: 'Delivery uncertain',
+                discarded: 'Discarded', failed: 'Failed'};
+            $('#wx-delivery-result').text(labels[data.delivery_stage] || decode(data.delivery_stage));
+        });
+    });
+    $('#wx-check-queued').click(function () {
+        $('#wx-delivery-id').val(this.dataset.delivery);
+        showTab('tools');
+        $('#wx-delivery-form').closest('details').prop('open', true);
+        $('#wx-delivery-load').click();
+    });
+
+    let appTokenRequest = 0;
+    function clearAppToken() {
+        appTokenRequest++;
+        $('#wx-mcp-token').val('').hide();
+        $('#wx-app-secret').hide();
+        $('#wx-app-token').val('').attr('type', 'password');
+        $('#wx-app-hide').text('Show token');
+    }
+    $tabs.on('shown.bs.tab', clearAppToken);
+    $(document).on('visibilitychange', () => { if (document.hidden) clearAppToken(); });
+    function renderAppAccounts(accounts) {
+        const $select = $('#wx-app-account');
+        const ids = JSON.stringify(accounts.map(({account_id, default: primary}) => [account_id, primary]));
+        if ($select.data('account-ids') === ids) return;
+        $select.data('account-ids', ids);
+        const previous = $select.val();
+        $select.empty();
+        for (const account of accounts) {
+            const id = decode(account.account_id);
+            $('<option>').val(id).text(id).prop('selected', account.default === true).appendTo($select);
+        }
+        $('<option value="*">').text('All linked accounts').appendTo($select);
+        if (previous && accounts.some(account => decode(account.account_id) === previous)) $select.val(previous);
+        if (!$('#wx-app-create').is('[aria-busy]')) $('#wx-app-create').prop('disabled', accounts.length === 0);
+    }
+    $('#wx-apps-load').click(function () {
+        runTool(this, 'apps', {}, data => renderResults('#wx-apps-list', data.apps || [], (app, $row) => {
+            const name = decode(app.name);
+            $('<strong>').text(name).appendTo($row);
+            $('<p>').text(decode(app.account) || 'All linked accounts').appendTo($row);
+            resultButton($row, 'Revoke', function () {
+                if (!confirm('Revoke the token for “' + name + '”? This app will lose access.')) return;
+                runTool(this, 'app-revoke', {name}, () => $('#wx-apps-load').click());
+            });
+        }, 'No iLink apps registered.'));
+    });
+    $('#wx-app-form').submit(function (event) {
+        event.preventDefault();
+        clearAppToken();
+        const request = appTokenRequest;
+        const name = $('#wx-app-name').val().trim();
+        const account = $('#wx-app-account').val();
+        if (!account || (account === '*' && !confirm('Allow this iLink app to use every linked account?'))) return;
+        runTool('#wx-app-create', 'app-create', {name, account: account === '*' ? null : account}, data => {
+            if (request === appTokenRequest && !document.hidden && $('#wx-tools').hasClass('active')) {
+                $('#wx-app-token').val(decode(data.token));
+                $('#wx-app-secret').show();
+            }
+            $('#wx-apps-load').click();
+        });
+    });
+    $('#wx-app-copy').click(() => copyText($('#wx-app-token').val(), 'iLink token'));
+    $('#wx-app-hide').click(function () {
+        const $token = $('#wx-app-token');
+        const show = $token.attr('type') === 'password';
+        $token.attr('type', show ? 'text' : 'password');
+        $(this).text(show ? 'Hide token' : 'Show token');
+    });
+    $('#wx-mcp-copy').click(function () {
+        const request = appTokenRequest;
+        runTool(this, 'mcp-token', {}, data => {
+            if (request !== appTokenRequest || document.hidden) return;
+            const $token = $('#wx-mcp-token').val(decode(data.token)).hide();
+            navigator.clipboard?.writeText($token.val()).then(() => {
+                if (request !== appTokenRequest) return;
+                $token.val('');
+                feedback('MCP token copied.', 'success');
+            }).catch(() => {
+                if (request !== appTokenRequest) return;
+                $token.show().focus().select();
+                feedback('Clipboard unavailable. Copy the selected token.', 'warning');
+            });
+            if (!navigator.clipboard) $token.show().focus().select();
+        });
+    });
+    $('#wx-realname-start').click(function () {
+        $('#wx-realname-link').hide().removeAttr('href');
+        $('#wx-realname-check').hide();
+        $('#wx-realname-result').empty();
+        runTool(this, 'verify-start', {}, data => {
+            let url;
+            try {
+                url = new URL(decode(data.auth_url));
+            } catch (_) {
+                return feedback('WeChat did not return a verification link.', 'danger');
+            }
+            if (url.protocol !== 'https:') return feedback('WeChat did not return an HTTPS verification link.', 'danger');
+            $('#wx-realname-link').attr('href', url.href).show();
+            $('#wx-realname-check').show();
+            $('#wx-realname-result').text('Open the WeChat link and complete verification, then check the result here.');
+        });
+    });
+    $('#wx-realname-check').click(function () {
+        runTool(this, 'verify-status', {}, data => {
+            $('#wx-realname-result').text(data.auth_status === 'passed'
+                ? 'Verification passed. Generate a new QR code to link WeChat.'
+                : 'WeChat verification status: ' + decode(data.auth_status));
         });
     });
 
@@ -614,6 +825,7 @@ $(function () {
         <li role="presentation" class="active"><a id="tab-overview-link" href="#wx-tab-overview" data-toggle="tab" role="tab" aria-controls="wx-tab-overview" aria-selected="true">{{ lang._('Overview') }}</a></li>
         <li role="presentation"><a id="tab-settings-link" href="#wx-tab-settings" data-toggle="tab" role="tab" aria-controls="wx-tab-settings" aria-selected="false" tabindex="-1">{{ lang._('Settings') }}</a></li>
         <li role="presentation"><a id="tab-api-link" href="#wx-api" data-toggle="tab" role="tab" aria-controls="wx-api" aria-selected="false" tabindex="-1">{{ lang._('API & webhooks') }}</a></li>
+        <li role="presentation"><a id="tab-tools-link" href="#wx-tools" data-toggle="tab" role="tab" aria-controls="wx-tools" aria-selected="false" tabindex="-1">{{ lang._('Tools') }}</a></li>
         <li role="presentation"><a id="tab-logs-link" href="#wx-tab-logs" data-toggle="tab" role="tab" aria-controls="wx-tab-logs" aria-selected="false" tabindex="-1">{{ lang._('Logs') }}</a></li>
     </ul>
     <div id="wx-action-msg" class="bridge-feedback" role="status" aria-live="polite"></div>
@@ -646,9 +858,20 @@ $(function () {
                         </ol>
                         <div class="bridge-row">
                             <button id="btn-wx-qr" class="btn btn-primary">{{ lang._('Generate QR code') }}</button>
+                            <button id="wx-cancel-add" class="btn btn-default" type="button" style="display:none">{{ lang._('Cancel linking') }}</button>
                             <button id="btn-wx-copy-qr-url" class="btn btn-default" style="display:none">{{ lang._('Copy QR link') }}</button>
                         </div>
                         <p id="wx-qr-state" class="bridge-hint" role="status"></p>
+                        <details class="bridge-tool bridge-rule">
+                            <summary>{{ lang._('WeChat requests identity verification') }}</summary>
+                            <p>{{ lang._('If WeChat requires real-name verification, complete it before generating a new QR code.') }}</p>
+                            <div class="bridge-row">
+                                <button id="wx-realname-start" class="btn btn-default" type="button">{{ lang._('Get verification link') }}</button>
+                                <a id="wx-realname-link" class="btn btn-default" target="_blank" rel="noopener noreferrer" style="display:none">{{ lang._('Open WeChat verification') }}</a>
+                                <button id="wx-realname-check" class="btn btn-default" type="button" style="display:none">{{ lang._('Check verification') }}</button>
+                            </div>
+                            <p id="wx-realname-result" class="bridge-hint" role="status"></p>
+                        </details>
                         <form id="wx-verify-panel" class="bridge-rule" style="display:none">
                             <label for="wx-verify-code">{{ lang._('Verification code') }}</label>
                             <div class="bridge-group">
@@ -682,7 +905,10 @@ $(function () {
                                     <label for="wx-send-text">{{ lang._('Message') }}</label>
                                     <textarea id="wx-send-text" rows="3" class="form-control" required></textarea>
                                 </div>
-                                <div><button id="btn-wx-send" class="btn btn-primary" type="submit">{{ lang._('Send message') }}</button></div>
+                                <div class="bridge-row">
+                                    <button id="btn-wx-send" class="btn btn-primary" type="submit">{{ lang._('Send message') }}</button>
+                                    <button id="wx-check-queued" type="button" class="btn btn-default" style="display:none">{{ lang._('Check delivery') }}</button>
+                                </div>
                             </fieldset>
                         </form>
                     </div>
@@ -698,7 +924,8 @@ $(function () {
                         <div id="wx-accounts-section" style="display:none">
                             <h4>{{ lang._('Identities') }}</h4>
                             <div id="wx-accounts" class="bridge-accounts"></div>
-                            <p class="bridge-hint">{{ lang._('Each row is a separately linked WeChat bot. Use Generate QR code to link another one; facade apps are pinned per identity via the API.') }}</p>
+                            <button id="wx-add-identity" class="btn btn-default btn-sm" type="button">{{ lang._('Link another account') }}</button>
+                            <p class="bridge-hint">{{ lang._('Manage iLink client apps in Tools.') }}</p>
                         </div>
                         <form id="wx-queue-form" class="bridge-rule">
                             <h4>{{ lang._('Queued messages') }} (<span id="wx-pending">—</span>)</h4>
@@ -742,6 +969,7 @@ $(function () {
                         <button id="btn-wx-copy-token" class="btn btn-default">{{ lang._('Copy token') }}</button>
                     </div>
                     <p class="bridge-hint">{{ lang._('Use this bearer token for REST and event streams. Keep it private.') }}</p>
+                    <p class="bridge-hint">{{ lang._('The REST API also supports image, video and file uploads, typing notifications and account-scoped requests.') }}</p>
                     <dl class="bridge-list bridge-rule bridge-token">
                         <dt>GET</dt><dd>/api/v1/status</dd>
                         <dt>POST</dt><dd>/api/v1/send</dd>
@@ -757,6 +985,57 @@ $(function () {
                         <button class="btn btn-default" data-setting="webhook_url">{{ lang._('Webhook settings') }}</button>
                     </div>
                 </div>
+            </div>
+        </div>
+
+        <div id="wx-tools" class="tab-pane" role="tabpanel" aria-labelledby="tab-tools-link">
+            <h4>{{ lang._('WeChat tools') }}</h4>
+            <p>{{ lang._('Find contacts, check delivery and manage credentials for apps that connect through iLink.') }}</p>
+            <div class="bridge-fields">
+                <details class="bridge-tool">
+                    <summary>{{ lang._('Contacts') }}</summary>
+                    <p>{{ lang._('Contacts and delivery records use the default WeChat identity. Change the default from Overview.') }}</p>
+                    <button id="wx-contacts-load" class="btn btn-default" type="button">{{ lang._('Load contacts') }}</button>
+                    <div id="wx-contacts-list" class="bridge-results" aria-live="polite"></div>
+                </details>
+                <details class="bridge-tool">
+                    <summary>{{ lang._('Recent messages') }}</summary>
+                    <button id="wx-history-load" class="btn btn-default" type="button">{{ lang._('Load messages') }}</button>
+                    <div id="wx-history-list" class="bridge-results" aria-live="polite"></div>
+                    <button id="wx-history-older" class="btn btn-default" style="display:none" type="button">{{ lang._('Load older messages') }}</button>
+                </details>
+                <details class="bridge-tool">
+                    <summary>{{ lang._('Delivery status') }}</summary>
+                    <p>{{ lang._('Check a delivery ID returned by the API or shown after a message is queued.') }}</p>
+                    <form id="wx-delivery-form" class="bridge-fields bridge-rule">
+                        <div><label for="wx-delivery-id">{{ lang._('Delivery ID') }}</label><input class="form-control" id="wx-delivery-id" required maxlength="128"></div>
+                        <div><button id="wx-delivery-load" class="btn btn-default" type="submit">{{ lang._('Check delivery') }}</button></div>
+                    </form>
+                    <div id="wx-delivery-result" class="bridge-results" aria-live="polite"></div>
+                </details>
+                <details class="bridge-tool">
+                    <summary>{{ lang._('iLink client apps') }}</summary>
+                    <p>{{ lang._('Give each app its own token and choose which linked account it can use.') }}</p>
+                    <button id="wx-apps-load" class="btn btn-default" type="button">{{ lang._('Load iLink apps') }}</button>
+                    <div id="wx-apps-list" class="bridge-results" aria-live="polite"></div>
+                    <form id="wx-app-form" class="bridge-fields bridge-rule">
+                        <div><label for="wx-app-name">{{ lang._('App name') }}</label><input class="form-control" id="wx-app-name" required maxlength="32" pattern="[A-Za-z0-9_-]+"></div>
+                        <div>
+                            <label for="wx-app-account">{{ lang._('WeChat identity') }}</label>
+                            <select class="form-control" id="wx-app-account">
+                                <option value="*">{{ lang._('All linked accounts') }}</option>
+                            </select>
+                        </div>
+                        <div><button id="wx-app-create" class="btn btn-default" type="submit" disabled>{{ lang._('Create app token') }}</button></div>
+                    </form>
+                    <div id="wx-app-secret" class="bridge-fields" style="display:none"><div><label for="wx-app-token">{{ lang._('New iLink token') }}</label><input class="form-control" id="wx-app-token" readonly autocomplete="off" type="password"></div><div class="bridge-row"><button id="wx-app-copy" class="btn btn-default" type="button">{{ lang._('Copy token') }}</button> <button id="wx-app-hide" class="btn btn-default" type="button">{{ lang._('Hide token') }}</button></div><p class="bridge-hint">{{ lang._('Copy this token now. It is only returned when created.') }}</p></div>
+                </details>
+                <details class="bridge-tool">
+                    <summary>{{ lang._('AI agent access') }}</summary>
+                    <input id="wx-mcp-token" class="form-control" type="text" aria-label="{{ lang._('MCP token') }}" readonly autocomplete="off" style="display:none">
+                    <p>{{ lang._('Use the MCP token for agent clients. Settings control which tools and networks can use it.') }}</p>
+                    <div class="bridge-row"><button id="wx-mcp-copy" class="btn btn-default" type="button">{{ lang._('Copy MCP token') }}</button> <button class="btn btn-default" data-setting="mcp_enabled">{{ lang._('MCP settings') }}</button></div>
+                </details>
             </div>
         </div>
 
