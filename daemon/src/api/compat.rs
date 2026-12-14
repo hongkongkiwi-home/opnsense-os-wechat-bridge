@@ -675,6 +675,42 @@ async fn compat_media(
     send_media_core(state, kind, payload, None).await
 }
 
+/// `GET /api/delivery?message_id=` — yuuouu parity
+/// (`handle_delivery`, api_handlers.py:663-694): stage lookup by delivery id
+/// or upstream message id. `pending_message_id` / `blocked_reason` /
+/// `overflow_session_id` are always null here — the gate keeps stage only
+/// (yuuouu stores them per-message in its DB); the keys exist so yuuouu
+/// integrations parse one fixed shape.
+pub async fn delivery_compat(
+    State(state): State<SharedState>,
+    Query(q): Query<DeliveryCompatQuery>,
+) -> Response {
+    let Some(engine) = state.engine() else {
+        return err_resp(StatusCode::SERVICE_UNAVAILABLE, "not logged in");
+    };
+    let stage = engine
+        .gate
+        .stage_of(&q.message_id)
+        .or_else(|| engine.gate.stage_of(&format!("out-{}", q.message_id)));
+    match stage {
+        Some(stage) => Json(json!({
+            "ok": true,
+            "message_id": q.message_id,
+            "delivery_stage": super::send::stage_code(&stage),
+            "pending_message_id": Value::Null,
+            "blocked_reason": Value::Null,
+            "overflow_session_id": Value::Null,
+        }))
+        .into_response(),
+        None => err_resp(StatusCode::NOT_FOUND, "message not found"),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct DeliveryCompatQuery {
+    pub message_id: String,
+}
+
 /// `POST /api/typing` — `{to}` (state defaults to start; yuuouu has no stop).
 pub async fn typing(
     State(state): State<SharedState>,
@@ -889,6 +925,7 @@ pub(crate) fn compat_router(state: SharedState) -> axum::Router<SharedState> {
         .route("/send_file", post(send_file))
         .route("/send_voice", post(send_voice))
         .route("/send_reference", post(send_reference))
+        .route("/delivery", get(delivery_compat))
         .route("/typing", post(typing))
         .route("/contacts", get(contacts))
         .route("/events", get(events))
@@ -987,6 +1024,51 @@ mod tests {
             .expect("seed contact");
         let addr = spawn_app(state.clone()).await;
         (state, dir, fake, TestClient::new(addr))
+    }
+
+    #[tokio::test]
+    async fn compat_delivery_reports_stage_by_entry_and_message_id() {
+        let (state, dir, _fake, client) = app_with_contact().await;
+        let engine = state.engine().expect("engine");
+        // Near-full send window → the compat send buffers, carrying entry_id.
+        engine
+            .contacts
+            .record_sends("user-1", crate::store::contacts::DeliveryStatus::Normal, 10)
+            .expect("counter");
+        let r = client
+            .post_json(
+                &format!("/api/send?token={TEST_TOKEN}"),
+                Some(TEST_TOKEN),
+                json!({"to": "Alice", "text": "queued"}),
+            )
+            .await;
+        assert_eq!(r.json()["buffered"], true, "{}", r.json());
+        let entry_id = r.json()["entry_id"].as_str().unwrap().to_string();
+        let r = client
+            .get(&format!("/api/delivery?message_id={entry_id}&token={TEST_TOKEN}"), None)
+            .await;
+        assert_eq!(r.status, 200);
+        let b = r.json();
+        assert_eq!(b["ok"], true);
+        assert_eq!(b["delivery_stage"], "buffered");
+        assert_eq!(b["pending_message_id"], Value::Null);
+        // Direct sends register under the "out-{message_id}" delivery key
+        // (engine outbound), so a bare upstream message id resolves too.
+        engine.gate.record_stage(
+            "out-321",
+            crate::engine::delivery::DeliveryStage::Direct { message_id: 321 },
+        );
+        let r = client
+            .get(&format!("/api/delivery?message_id=321&token={TEST_TOKEN}"), None)
+            .await;
+        assert_eq!(r.status, 200, "{}", r.json());
+        assert_eq!(r.json()["delivery_stage"], "direct");
+        // Unknown id → 404 like yuuouu's "message not found".
+        let r = client
+            .get(&format!("/api/delivery?message_id=nope&token={TEST_TOKEN}"), None)
+            .await;
+        assert_eq!(r.status, 404);
+        std::fs::remove_dir_all(dir).ok();
     }
 
     #[tokio::test]
@@ -1440,6 +1522,7 @@ mod tests {
             "/api/send_voice",
             "/api/send_reference",
             "/api/typing",
+            "/api/delivery",
             "/api/contacts",
             "/api/events",
             "/api/accounts",
