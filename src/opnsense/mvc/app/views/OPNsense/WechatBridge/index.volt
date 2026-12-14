@@ -101,6 +101,12 @@ $(function () {
         return htmlDecode(String(value ?? ''));
     }
 
+    // HTML-escape an identifier for interpolation (ids never ride HTML
+    // attributes — actions carry an index into the cached status instead).
+    function escId(value) {
+        return $('<div>').text(String(value ?? '')).html();
+    }
+
     function feedback(text, level = 'info') {
         const $msg = $('#wx-action-msg');
         $msg.attr('class', 'bridge-feedback alert alert-' + level).text(text);
@@ -196,6 +202,27 @@ $(function () {
             else badge('Connected', 'ok');
         }
         $('#wx-account').text(decode(data.account_id) || '—');
+        // §Phase 7: one row per linked identity (default marked; switch or
+        // unlink from here). Ids come from the cached status object, never
+        // from HTML attributes.
+        const accounts = Array.isArray(data.accounts) ? data.accounts : [];
+        $('#wx-accounts-section').toggle(online && accounts.length > 0);
+        $('#wx-accounts').html(accounts.map((a, i) => {
+            const state = a.poll_running ? 'Active' : 'Idle';
+            const mark = a.default
+                ? ' <span class="label label-success" style="margin-left:4px">default</span>'
+                : '';
+            const actions = [];
+            if (!a.default) {
+                actions.push('<button type="button" class="btn btn-xs btn-default" data-wx-act="default" data-wx-idx="' + i + '">Make default</button>');
+            }
+            actions.push('<button type="button" class="btn btn-xs btn-default" data-wx-act="remove" data-wx-idx="' + i + '">Unlink</button>');
+            return '<div class="bridge-account-row" style="display:flex;align-items:center;gap:6px;padding:3px 0">'
+                + '<span style="flex:1 1 auto;overflow-wrap:anywhere">' + escId(a.account_id) + mark + '</span>'
+                + '<span class="bridge-hint">' + state + '</span>'
+                + actions.join(' ')
+                + '</div>';
+        }).join(''));
         $('#wx-user').text(decode(data.user_id) || '—');
         $('#wx-lastpoll').text(pollAge == null ? '—' : age(pollAge) + ' ago');
         $('#wx-poll-state').text(data.poll_running ? 'Active' : 'Idle');
@@ -248,6 +275,26 @@ $(function () {
             feedback('Account unlinked.', 'success');
             loadStatus();
         });
+    });
+
+    // §Phase 7: per-identity actions from the Identities list.
+    $('#wx-accounts').on('click', '[data-wx-act]', function () {
+        const act = this.dataset.wxAct;
+        const acct = (status?.accounts || [])[Number(this.dataset.wxIdx)];
+        if (!acct || !acct.account_id) return;
+        if (act === 'default') {
+            if (!confirm('Make ' + acct.account_id + ' the default identity? Unscoped API requests will target it.')) return;
+            post(this, 'accountdefault', {account_id: acct.account_id}, function () {
+                feedback('Default identity switched.', 'success');
+                loadStatus();
+            });
+        } else if (act === 'remove') {
+            if (!confirm('Unlink identity ' + acct.account_id + '? Its session is cleared; linked apps using it stop until you link again.')) return;
+            post(this, 'accountremove', {account_id: acct.account_id}, function () {
+                feedback('Identity removed.', 'success');
+                loadStatus();
+            });
+        }
     });
 
     // Each login has its own polling chain. A late response must never replace a newer QR.
@@ -648,6 +695,11 @@ $(function () {
                             <dt>{{ lang._('Session age') }}</dt><dd id="wx-session-age">—</dd>
                         </dl>
                         <button id="btn-wx-logout" class="btn btn-default btn-sm"><i class="fa fa-unlink" aria-hidden="true"></i> {{ lang._('Unlink account') }}</button>
+                        <div id="wx-accounts-section" style="display:none">
+                            <h4>{{ lang._('Identities') }}</h4>
+                            <div id="wx-accounts" class="bridge-accounts"></div>
+                            <p class="bridge-hint">{{ lang._('Each row is a separately linked WeChat bot. Use Generate QR code to link another one; facade apps are pinned per identity via the API.') }}</p>
+                        </div>
                         <form id="wx-queue-form" class="bridge-rule">
                             <h4>{{ lang._('Queued messages') }} (<span id="wx-pending">—</span>)</h4>
                             <p class="bridge-hint">{{ lang._('WeChat can hold messages until a contact replies. Auto Flush retries them on reply, or you can retry now for one contact.') }}</p>

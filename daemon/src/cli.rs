@@ -130,6 +130,29 @@ pub async fn ctl(
             "/api/v1/logout".to_string(),
             Some(json!({})),
         ),
+        "account-default" => {
+            // §Phase 7: switch the implicit (default) identity.
+            let account_id = opts
+                .get("account-id")
+                .ok_or("account-default requires --account-id <id>")?;
+            (
+                http::Method::POST,
+                "/api/v1/accounts/default".to_string(),
+                Some(json!({"account_id": account_id})),
+            )
+        }
+        "account-remove" => {
+            // §Phase 7: stop + forget one identity (session file dropped;
+            // stores stay on disk for re-login).
+            let account_id = opts
+                .get("account-id")
+                .ok_or("account-remove requires --account-id <id>")?;
+            (
+                http::Method::DELETE,
+                format!("/api/v1/accounts/{}", encode(account_id)),
+                None,
+            )
+        }
         "pull" => {
             let to = opts.get("to").ok_or("pull requires --to <contact>")?;
             (
@@ -176,7 +199,7 @@ pub async fn ctl(
             return fail(
                 out,
                 &format!(
-                    "unknown ctl subcommand '{other}' (want status|token|qr|qr-status|qr-verify|logout|pull|send|notify|webhook-test)"
+                    "unknown ctl subcommand '{other}' (want status|token|qr|qr-status|qr-verify|logout|account-default|account-remove|pull|send|notify|webhook-test)"
                 ),
             );
         }

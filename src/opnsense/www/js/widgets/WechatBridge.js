@@ -32,6 +32,11 @@ const injectStyles = () => {
         .wx-w-alert .wx-w-alert-body { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
         .wx-w-alert .wx-w-alert-hint { font-weight: 500; opacity: 0.85; }
         .wx-w-empty { text-align: center; padding: 14px 10px; opacity: 0.75; font-size: 12.5px; }
+        .wx-w-accts { display: flex; flex-direction: column; gap: 4px; padding-top: 8px; border-top: 1px solid rgba(148, 163, 184, 0.18); }
+        .wx-w-acct { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 12.5px; line-height: 1.4; min-width: 0; }
+        .wx-w-acct-name { overflow-wrap: anywhere; font-weight: 600; }
+        .wx-w-acct.is-default .wx-w-acct-state { color: #15945a; font-weight: 600; }
+        .wx-w-acct-state { opacity: 0.8; flex-shrink: 0; }
     `;
     document.head.appendChild(style);
 };
@@ -117,6 +122,17 @@ export default class WechatBridge extends BaseTableWidget {
 
         const sessionAge = data.session_age_s != null ? humanAge(data.session_age_s) : '—';
         const aging = loggedIn && data.session_age_s != null && data.session_age_s >= 14 * 86400;
+        // §Phase 7: with more than one linked identity, list them all (the
+        // default first-class account stays in the meta tiles).
+        const accounts = Array.isArray(data.accounts) ? data.accounts : [];
+        const acctLines = accounts.length > 1 ? `
+            <div class="wx-w-accts">
+                ${accounts.map((a) => `
+                <div class="wx-w-acct${a.default ? ' is-default' : ''}">
+                    <span class="wx-w-acct-name">${esc(a.account_id || '—')}</span>
+                    <span class="wx-w-acct-state">${esc(a.default ? (t.default_acct || 'default') : (a.poll_running ? 'active' : 'idle'))}</span>
+                </div>`).join('')}
+            </div>` : '';
 
         $root.html(`
             <div class="wx-w-top">
@@ -137,6 +153,7 @@ export default class WechatBridge extends BaseTableWidget {
                 ${meta(t.pending || 'Pending', esc(data.pending_total != null ? data.pending_total : '—'))}
                 ${meta(t.session || 'Session', esc(sessionAge))}
             </div>
+            ${acctLines}
             ${aging ? `<div class="wx-w-hint">${esc(t.rescan_hint || 'If messages fail, link your account again from WeChat Overview.')}</div>` : ''}
         `);
     }

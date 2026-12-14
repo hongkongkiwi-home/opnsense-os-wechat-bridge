@@ -87,6 +87,43 @@ class ServiceController extends ApiControllerBase
         return $this->runJsonAction('status');
     }
 
+    /**
+     * §Phase 7: switch the implicit (default) identity. account_id matches
+     * the same safe charset as login_id (ilink user ids carry `@`).
+     */
+    public function accountDefaultAction(): array
+    {
+        if (!$this->request->isPost()) {
+            return ['ok' => false, 'error' => 'POST required'];
+        }
+        $accountId = (string)$this->request->getPost('account_id', 'string', '');
+        if ($accountId === '') {
+            return ['ok' => false, 'error' => 'account_id is required'];
+        }
+        if (!self::safeParam($accountId)) {
+            return ['ok' => false, 'error' => 'account_id must match [A-Za-z0-9_@.:-]{1,128}'];
+        }
+        return $this->runJsonAction('account-default', [$accountId]);
+    }
+
+    /**
+     * §Phase 7: stop and forget one identity (stores stay for re-login).
+     */
+    public function accountRemoveAction(): array
+    {
+        if (!$this->request->isPost()) {
+            return ['ok' => false, 'error' => 'POST required'];
+        }
+        $accountId = (string)$this->request->getPost('account_id', 'string', '');
+        if ($accountId === '') {
+            return ['ok' => false, 'error' => 'account_id is required'];
+        }
+        if (!self::safeParam($accountId)) {
+            return ['ok' => false, 'error' => 'account_id must match [A-Za-z0-9_@.:-]{1,128}'];
+        }
+        return $this->runJsonAction('account-remove', [$accountId]);
+    }
+
     public function tokenAction(): array
     {
         return $this->runJsonAction('token');
