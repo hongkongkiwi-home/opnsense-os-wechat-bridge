@@ -211,6 +211,9 @@ pub struct Engine {
     pub spacing: outbound::GlobalSpacing,
     /// Bot-echo message_id → delivery id awaiting confirmation. Bounded.
     echo_awaiting: Mutex<HashMap<u64, String>>,
+    /// Quote resolution cache (muse/openclaw pattern): message_id → text/
+    /// media, svr_id index — resolves inbound `ref_msg` for fan-out.
+    pub quotes: std::sync::Arc<Mutex<crate::store::quotes::QuoteStore>>,
 }
 
 impl Engine {
@@ -227,6 +230,7 @@ impl Engine {
         let contacts = Arc::new(ContactStore::load(data_dir)?);
         let journal = Arc::new(Journal::open(data_dir)?);
         let pending = Arc::new(PendingStore::load(data_dir)?);
+        let quotes = Arc::new(Mutex::new(crate::store::quotes::QuoteStore::load(data_dir)?));
         let gate = Arc::new(OutboundGate::new(
             contacts.clone(),
             pending.clone(),
@@ -257,6 +261,7 @@ impl Engine {
             journal,
             pending,
             gate,
+            quotes,
             bus,
             webhook,
             typing: Arc::new(TypingCache::new()),
@@ -481,6 +486,51 @@ impl Engine {
         // the downloaded file when the fetch succeeds; failures degrade to
         // media:null with a logged warning (the message still fans out).
         let media_meta = self.persist_inbound_media(&entry).await;
+        // Quote cache: every inbound message is quotable content for a
+        // future ref_msg (muse quote_cache). svr_id rides `extra` upstream.
+        {
+            let svr = m
+                .extra
+                .get("svr_id")
+                .map(|v| match v {
+                    serde_json::Value::String(s) => s.clone(),
+                    other => other.to_string(),
+                })
+                .filter(|s| s != "null");
+            let media_path = media_meta
+                .as_ref()
+                .and_then(|mm| mm.get("path"))
+                .and_then(|p| p.as_str())
+                .map(str::to_string);
+            self.quotes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .record(
+                    m.message_id.as_ref().map(|id| id.0).unwrap_or(0),
+                    svr.as_deref(),
+                    parsed.text.as_deref(),
+                    media_path.as_deref(),
+                    unix_now(),
+                );
+        }
+        // Resolve the quoted reference (cache → inline item text → title →
+        // id marker; hermes adapter.py:572-608 shapes).
+        let quoted_text = m
+            .item_list
+            .as_deref()
+            .unwrap_or(&[])
+            .iter()
+            .find_map(|item| item.ref_msg.as_ref())
+            .and_then(|r| {
+                let item_text = r
+                    .message_item
+                    .as_deref()
+                    .and_then(|i| i.text_content());
+                self.quotes
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .resolve_ref(item_text, r.title.as_deref(), r.svr_id.as_deref())
+            });
         let is_command = parsed
             .text
             .as_deref()
@@ -496,6 +546,7 @@ impl Engine {
             "msg_type": parsed.msg_type,
             "message_id": m.message_id.as_ref().map(|id| id.0),
             "reference": parsed.quote,
+            "quoted_text": quoted_text,
             "media": media_meta,
             "timestamp": entry.ts,
             "is_command": is_command,
@@ -1360,6 +1411,50 @@ mod tests {
             panic!("want Failed, got {resp:?}")
         };
         assert_eq!(error, "contact not found: ghost (user must message the bot first)");
+        let _ = std::fs::remove_dir_all(&fx.dir);
+    }
+
+    #[tokio::test]
+    async fn quoted_inbound_fans_out_with_resolved_quoted_text() {
+        let fx = fixture("quote", true);
+        // Original message, recorded into the quote cache with its svr_id.
+        let mut original = inbound_msg(1001, "u@im.wechat", "the original", "ctx-1");
+        original
+            .extra
+            .insert("svr_id".into(), serde_json::json!("1001"));
+        fx.engine
+            .handle_poll_event(PollEvent::Messages(vec![original]))
+            .await;
+        // Quote of it: id-only ref_msg shape (hermes adapter.py:608).
+        let mut raw = serde_json::json!({
+            "seq": 1002,
+            "message_id": 1002,
+            "from_user_id": "u@im.wechat",
+            "message_type": 1,
+            "item_list": [{
+                "type": 1,
+                "text_item": {"text": "reply"},
+                "ref_msg": {"svr_id": "1001"}
+            }],
+            "context_token": "ctx-1",
+            "svr_id": "1002",
+        });
+        let quoted: Message = serde_json::from_value(raw.clone()).unwrap();
+        fx.engine
+            .handle_poll_event(PollEvent::Messages(vec![quoted]))
+            .await;
+        wait_for_requests(&fx.hooks, 2).await;
+        let body = fx.hooks.request(1).body_json();
+        assert_eq!(
+            body["quoted_text"].as_str(),
+            Some("the original"),
+            "cache hit resolves the id-only ref: {body}"
+        );
+        assert!(body["reference"].is_object(), "raw ref_msg kept");
+        // A non-quoted fan-out carries quoted_text:null (fixed shape).
+        let first = fx.hooks.request(0).body_json();
+        assert!(first["quoted_text"].is_null());
+        let _ = raw;
         let _ = std::fs::remove_dir_all(&fx.dir);
     }
 

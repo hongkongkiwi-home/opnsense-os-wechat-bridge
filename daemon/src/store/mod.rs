@@ -5,6 +5,7 @@ pub mod contacts;
 pub mod cursor;
 pub mod journal;
 pub mod pending;
+pub mod quotes;
 pub mod session;
 
 use std::fs::{OpenOptions};
