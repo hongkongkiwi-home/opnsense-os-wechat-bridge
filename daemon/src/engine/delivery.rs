@@ -56,6 +56,9 @@ pub enum DeliveryStage {
     /// Sent and acked with a message_id before any echo confirmation.
     Direct { message_id: u64 },
     /// Direct send later confirmed by the bot-echo round trip.
+    /// (Plan extension beyond §State's stage table: the plan stops at
+    /// `direct`; `confirmed` adds the bot-echo round-trip signal so
+    /// /api/v1/delivery can distinguish acked from echo-confirmed.)
     Confirmed { message_id: u64 },
     /// Acked without message_id, or timed out — may or may not have arrived.
     AcceptedUnconfirmed,
@@ -92,6 +95,9 @@ pub struct IdemRecord {
     pub stage: DeliveryStage,
     pub buffered: bool,
     pub at: u64,
+    /// True while the send is in flight (intent recorded before the send
+    /// future runs); `record_request_id` clears it with the final stage.
+    pub in_flight: bool,
 }
 
 /// Outcome of checking a request_id against the idempotency map.
@@ -111,6 +117,10 @@ pub enum FlushStop {
     Budget,
     Uncertain,
     ApiLimit,
+    /// The per-contact reserve returned Buffer (quota_10, or muted with
+    /// the same stop semantics): the flush must not bypass the reply
+    /// limit, so it stops and the current entry stays Pending.
+    Quota10,
     Failed(String),
     QueueEmpty,
 }
@@ -181,7 +191,9 @@ impl OutboundGate {
     }
 
     /// Buffer one outbound message: append to the pending queue, mark the
-    /// contact Buffering, record the Buffered stage. Returns the entry.
+    /// contact Buffering, name the buffered batch (`pending_session_id`,
+    /// set on the first buffer of a contact window and cleared when the
+    /// queue drains), record the Buffered stage. Returns the entry.
     #[allow(clippy::too_many_arguments)] // explicit §State fields; internal ctor
     pub fn buffer(
         &self,
@@ -194,6 +206,11 @@ impl OutboundGate {
         fp: Option<&str>,
         time_sensitive: bool,
     ) -> std::io::Result<PendingEntry> {
+        // yuuouu parity: one session id per buffered batch (ofs_<epoch>_<hex8>).
+        if self.contacts.get(user_id).is_none_or(|c| c.pending_session_id.is_none()) {
+            let id = format!("ofs_{}_{:08x}", unix_now(), crate::net::headers::rand_u32());
+            let _ = self.contacts.set_pending_session(user_id, Some(id));
+        }
         let mut entry = PendingEntry::new(user_id, kind, payload, source);
         entry.blocked_reason = Some(reason);
         entry.request_id = request_id.map(str::to_string);
@@ -208,10 +225,13 @@ impl OutboundGate {
         Ok(entry)
     }
 
-    /// §Task 2.4 `register_send_result`: Sent → count+=1 (+status);
-    /// Uncertain → mark pending Uncertain, NO count bump; Failed(rate
-    /// limited) → pending ApiLimit, queue order kept; Failed(other) →
-    /// Failed stage + audit log (entry Discarded with send_error).
+    /// §Task 2.4 `register_send_result`: Sent → count += chunk count
+    /// (one API call can carry several upstream messages — the reply
+    /// limit counts MESSAGES); Uncertain → mark pending Uncertain and
+    /// count conservatively (delivered-assumption, keeps the Warn footer
+    /// once-per-window); Failed(rate limited) → pending ApiLimit, queue
+    /// order kept; Failed(other) → Failed stage + audit log (entry
+    /// Discarded with send_error).
     /// `entry_id` is set when the send came from the pending queue (flush).
     /// Returns the resulting delivery stage.
     pub fn register_send_result(
@@ -222,8 +242,8 @@ impl OutboundGate {
         outcome: &SendOutcome,
     ) -> DeliveryStage {
         match outcome {
-            SendOutcome::Sent { message_id } => {
-                let _ = self.contacts.record_send(user_id, status);
+            SendOutcome::Sent { message_id, chunks } => {
+                let _ = self.contacts.record_sends(user_id, status, *chunks);
                 if let Some(id) = entry_id {
                     let _ = self.pending.update(id, |e| {
                         e.state = PendingState::Pulled;
@@ -239,9 +259,13 @@ impl OutboundGate {
                 }
                 stage
             }
-            SendOutcome::Uncertain => {
+            SendOutcome::Uncertain { chunks } => {
                 // The server may have delivered despite no ack — never
-                // retry (muse rule); surface accepted_unconfirmed.
+                // retry (muse rule); surface accepted_unconfirmed. yuuouu
+                // semantics: assume delivered so the count stays true —
+                // an Uncertain on the 10th slot must not hand out a
+                // second Warn footer.
+                let _ = self.contacts.record_sends(user_id, status, *chunks);
                 if let Some(id) = entry_id {
                     let _ = self.pending.update(id, |e| {
                         e.state = PendingState::Uncertain;
@@ -285,13 +309,20 @@ impl OutboundGate {
         }
     }
 
-    /// §Task 2.4 `on_inbound`: reset the counter + clear the reply-limit
-    /// state (contacts store), then — when `auto_flush` — hand back the
-    /// buffered entries (oldest first) for the engine to flush. With
-    /// auto_flush off the entries stay `pending` (READY_PULL: flushed only
-    /// by `POST /api/v1/pull`).
-    pub fn on_inbound(&self, user_id: &str) -> std::io::Result<Vec<PendingEntry>> {
-        let _ = self.contacts.on_inbound(user_id, None, None, None);
+    /// §Task 2.4 `on_inbound`: learn the contact (name/token) AND reset
+    /// the counter + clear the reply-limit state in ONE contacts-store
+    /// call (single call site — the engine no longer upserts separately),
+    /// then — when `auto_flush` — hand back the buffered entries (oldest
+    /// first) for the engine to flush. With auto_flush off the entries
+    /// stay `pending` (READY_PULL: flushed only by `POST /api/v1/pull`).
+    pub fn on_inbound(
+        &self,
+        user_id: &str,
+        name: Option<&str>,
+        remark: Option<&str>,
+        context_token: Option<&str>,
+    ) -> std::io::Result<Vec<PendingEntry>> {
+        self.contacts.on_inbound(user_id, name, remark, context_token)?;
         if !self.auto_flush {
             return Ok(Vec::new());
         }
@@ -302,6 +333,12 @@ impl OutboundGate {
     /// first non-Sent outcome (§Task 2.4). Each Sent entry is marked Pulled
     /// and counted; Uncertain marks the entry and stops; a rate-limited
     /// failure keeps the remaining queue intact.
+    ///
+    /// The pending queue is NOT exempt from the reply limit (yuuouu
+    /// parity, delivery.py): `reserve` is consulted per entry — the Warn
+    /// entry carries [`WARN_FOOTER`], a Buffer decision (quota_10, or
+    /// muted with the same semantics) stops the flush with
+    /// [`FlushStop::Quota10`] and the entry stays Pending.
     pub async fn flush<F>(&self, user_id: &str, budget: usize, spacing: Duration, mut sender: F) -> FlushReport
     where
         F: FnMut(PendingEntry) -> BoxFuture<'static, SendOutcome> + Send,
@@ -317,33 +354,50 @@ impl OutboundGate {
                 report.stopped_reason = Some(FlushStop::Budget);
                 break;
             }
+            let warned = match self.reserve(user_id) {
+                Decision::Allow => false,
+                Decision::Warn => true,
+                Decision::Buffer { .. } => {
+                    // quota_10 or muted: stop here, entry stays Pending.
+                    report.stopped_reason = Some(FlushStop::Quota10);
+                    break;
+                }
+            };
+            // The 10th send carries the warning footer (payload only — the
+            // stored entry keeps its original text).
+            let entry = if warned {
+                let mut e = entry;
+                if let Some(t) = e.payload.get("text").and_then(serde_json::Value::as_str) {
+                    e.payload["text"] = serde_json::Value::String(format!("{t}\n{WARN_FOOTER}"));
+                }
+                e
+            } else {
+                entry
+            };
             if i > 0 && !spacing.is_zero() {
                 tokio::time::sleep(spacing).await;
             }
             let outcome = (sender)(entry.clone()).await;
+            let status = if warned { DeliveryStatus::Warned } else { DeliveryStatus::Normal };
             match &outcome {
-                SendOutcome::Sent { message_id } => {
+                SendOutcome::Sent { message_id, .. } => {
                     let id = message_id.to_owned();
-                    let stage = self.register_send_result(
-                        user_id,
-                        Some(&entry.id),
-                        DeliveryStatus::Normal,
-                        &outcome,
-                    );
-                    self.record_stage(&entry.id, stage);
+                    // register_send_result already records the entry's
+                    // stage; no duplicate record_stage here.
+                    self.register_send_result(user_id, Some(&entry.id), status, &outcome);
                     report.flushed.push((entry.id.clone(), id));
                 }
-                SendOutcome::Uncertain => {
-                    self.register_send_result(user_id, Some(&entry.id), DeliveryStatus::Normal, &outcome);
+                SendOutcome::Uncertain { .. } => {
+                    self.register_send_result(user_id, Some(&entry.id), status, &outcome);
                     report.stopped_reason = Some(FlushStop::Uncertain);
                     break;
                 }
                 SendOutcome::Failed(e) => {
                     if matches!(e, IlinkError::RateLimited { .. }) {
-                        self.register_send_result(user_id, Some(&entry.id), DeliveryStatus::Normal, &outcome);
+                        self.register_send_result(user_id, Some(&entry.id), status, &outcome);
                         report.stopped_reason = Some(FlushStop::ApiLimit);
                     } else {
-                        self.register_send_result(user_id, Some(&entry.id), DeliveryStatus::Normal, &outcome);
+                        self.register_send_result(user_id, Some(&entry.id), status, &outcome);
                         report.stopped_reason = Some(FlushStop::Failed(e.to_string()));
                     }
                     break;
@@ -390,6 +444,17 @@ impl OutboundGate {
                 swept.push(entry);
             }
         }
+        // Housekeeping: prune terminal-state entries (Pulled/Discarded)
+        // older than the 168 h media TTL so pending.jsonl cannot grow
+        // without bound. Age counts from created_at (updated_at is
+        // re-stamped by every store mutation, so it cannot carry "how
+        // long has this been terminal"). Uncertain entries stay
+        // (delivery is ambiguous).
+        let cutoff = TTL_MEDIA_H * 3600;
+        let _ = self.pending.prune(|e| {
+            !matches!(e.state, PendingState::Pulled | PendingState::Discarded)
+                || now.saturating_sub(e.created_at) < cutoff
+        });
         swept
     }
 
@@ -403,6 +468,44 @@ impl OutboundGate {
         }
     }
 
+    /// Idempotency at the serialization point (muse send-ledger parity):
+    /// check AND record the send intent in one atomic step, called while
+    /// holding the per-contact lock. `First` inserts an in-flight record
+    /// BEFORE the send future runs, so a duplicate arriving mid-send (or a
+    /// crash mid-send) replays instead of double-sending;
+    /// `record_request_id` later overwrites the intent with the final
+    /// stage. Double-checked locking: the pre-lock `check_request_id` fast
+    /// path alone is racy — two concurrent same-request_id sends both pass
+    /// it, but only the first claim here proceeds.
+    pub fn claim_request_id(&self, request_id: &str, fp: &str) -> IdemCheck {
+        let mut idem = self.idem.lock().unwrap_or_else(|e| e.into_inner());
+        match idem.0.get(request_id) {
+            Some(record) if record.fingerprint == fp => {
+                if record.in_flight {
+                    log::debug!("request_id {request_id} replayed mid-send (in-flight intent)");
+                }
+                return IdemCheck::Replay(record.clone());
+            }
+            Some(_) => return IdemCheck::Conflict,
+            None => {}
+        }
+        let record = IdemRecord {
+            fingerprint: fp.to_string(),
+            stage: DeliveryStage::AcceptedUnconfirmed,
+            buffered: false,
+            at: unix_now(),
+            in_flight: true,
+        };
+        if idem.0.insert(request_id.to_string(), record).is_none() {
+            idem.1.push_back(request_id.to_string());
+            while idem.1.len() > IDEM_MAP_CAP {
+                let evicted = idem.1.pop_front().expect("non-empty");
+                idem.0.remove(&evicted);
+            }
+        }
+        IdemCheck::First
+    }
+
     /// Record the outcome of a request_id (call once per logical send).
     pub fn record_request_id(&self, request_id: &str, fp: &str, stage: DeliveryStage, buffered: bool) {
         let mut idem = self.idem.lock().unwrap_or_else(|e| e.into_inner());
@@ -413,6 +516,7 @@ impl OutboundGate {
                 stage,
                 buffered,
                 at: unix_now(),
+                in_flight: false,
             },
         )
         .is_none()
@@ -428,6 +532,27 @@ impl OutboundGate {
     /// Stage record for `/api/v1/delivery?id=…`.
     pub fn stage_of(&self, id: &str) -> Option<DeliveryStage> {
         self.stages.lock().unwrap_or_else(|e| e.into_inner()).0.get(id).cloned()
+    }
+
+    /// Echo-race fallback: the bot echo arrived before the send registered
+    /// its await (`await_echo`). Scan the stage map for a Direct/Pulled
+    /// stage carrying this message_id and flip it to Confirmed. Returns
+    /// the delivery id that was confirmed, if any.
+    pub fn confirm_by_message_id(&self, message_id: u64) -> Option<String> {
+        let mut stages = self.stages.lock().unwrap_or_else(|e| e.into_inner());
+        let key = stages
+            .0
+            .iter()
+            .find(|(_, s)| {
+                matches!(
+                    s,
+                    DeliveryStage::Direct { message_id: m } | DeliveryStage::Pulled { message_id: m }
+                        if *m == message_id
+                )
+            })
+            .map(|(k, _)| k.clone())?;
+        stages.0.insert(key.clone(), DeliveryStage::Confirmed { message_id });
+        Some(key)
     }
 
     pub fn record_stage(&self, id: &str, stage: DeliveryStage) {
@@ -484,7 +609,7 @@ mod tests {
     }
 
     fn sent(id: u64) -> SendOutcome {
-        SendOutcome::Sent { message_id: id }
+        SendOutcome::Sent { message_id: id, chunks: 1 }
     }
 
     /// Drive a contact to exactly `n` consecutive sends.
@@ -582,7 +707,7 @@ mod tests {
         prime_sends(&fx, user, 12);
         fx.gate.buffer(user, "text", serde_json::json!({"text": "a"}), "api", BlockedReason::Quota10, None, None, false).unwrap();
         fx.gate.buffer(user, "text", serde_json::json!({"text": "b"}), "api", BlockedReason::Quota10, None, None, false).unwrap();
-        let to_flush = fx.gate.on_inbound(user).unwrap();
+        let to_flush = fx.gate.on_inbound(user, None, None, None).unwrap();
         assert_eq!(to_flush.len(), 2);
         assert_eq!(to_flush[0].payload["text"], "a", "oldest first");
         // Counter reset → next reserve is Allow even with the queue full.
@@ -594,7 +719,7 @@ mod tests {
         let user2 = "f2@im.wechat";
         prime_sends(&fx2, user2, 12);
         fx2.gate.buffer(user2, "text", serde_json::json!({"text": "c"}), "api", BlockedReason::Quota10, None, None, false).unwrap();
-        assert!(fx2.gate.on_inbound(user2).unwrap().is_empty());
+        assert!(fx2.gate.on_inbound(user2, None, None, None).unwrap().is_empty());
         assert_eq!(fx2.gate.pending.pending_for(user2).len(), 1, "READY_PULL keeps the queue");
         let _ = std::fs::remove_dir_all(&fx.dir);
         let _ = std::fs::remove_dir_all(&fx2.dir);
@@ -680,7 +805,7 @@ mod tests {
         for t in ["a", "b"] {
             fx2.gate.buffer(user2, "text", serde_json::json!({"text": t}), "api", BlockedReason::Quota10, None, None, false).unwrap();
         }
-        let sender = box_sender(VecDeque::from(vec![sent(1), SendOutcome::Uncertain]));
+        let sender = box_sender(VecDeque::from(vec![sent(1), SendOutcome::Uncertain { chunks: 1 }]));
         let report = fx2.gate.flush(user2, 10, Duration::ZERO, sender).await;
         assert_eq!(report.stopped_reason, Some(FlushStop::Uncertain));
         let uncertain = fx2.gate.pending.list(|_| true);
@@ -724,10 +849,10 @@ mod tests {
         let stage = fx.gate.register_send_result(user, None, DeliveryStatus::Normal, &sent(7));
         assert_eq!(stage, DeliveryStage::Direct { message_id: 7 });
         assert_eq!(fx.gate.contacts.get(user).unwrap().consecutive_sends, 1);
-        // Uncertain direct → NO count bump.
-        let stage = fx.gate.register_send_result(user, None, DeliveryStatus::Normal, &SendOutcome::Uncertain);
+        // Uncertain direct → still counts (conservative delivered-assumption).
+        let stage = fx.gate.register_send_result(user, None, DeliveryStatus::Normal, &SendOutcome::Uncertain { chunks: 1 });
         assert_eq!(stage, DeliveryStage::AcceptedUnconfirmed);
-        assert_eq!(fx.gate.contacts.get(user).unwrap().consecutive_sends, 1, "uncertain never counts");
+        assert_eq!(fx.gate.contacts.get(user).unwrap().consecutive_sends, 2, "uncertain counts its chunk");
         // Hard -2 direct → the message is buffered (api_limit) for order.
         let entry = fx
             .gate
@@ -742,7 +867,7 @@ mod tests {
         let held = fx.gate.pending.get(&entry.id).unwrap();
         assert_eq!(held.state, PendingState::Pending);
         assert_eq!(held.blocked_reason, Some(BlockedReason::ApiLimit));
-        assert_eq!(fx.gate.contacts.get(user).unwrap().consecutive_sends, 1, "api-limit never counts");
+        assert_eq!(fx.gate.contacts.get(user).unwrap().consecutive_sends, 2, "api-limit never counts");
         // Other failure → Discarded + Failed stage + audit log.
         let stage = fx.gate.register_send_result(
             user,
@@ -758,8 +883,147 @@ mod tests {
     }
 
     #[test]
-    fn ttl_boundaries_and_disable() {
+    fn chunked_send_counts_every_upstream_message() {
+        let fx = fixture(true);
+        let user = "cc@im.wechat";
+        // One 3-chunk API send counts +3 against the reply limit.
+        fx.gate.register_send_result(user, None, DeliveryStatus::Normal, &SendOutcome::Sent { message_id: 1, chunks: 3 });
+        assert_eq!(fx.gate.contacts.get(user).unwrap().consecutive_sends, 3);
+        // Crossing 10 mid-chunks: the footer decision was made on the
+        // pre-add count (read-based reserve), but the NEXT reserve sees
+        // the true post-add count and buffers.
+        fx.gate.contacts.on_inbound(user, Some("U"), None, None).unwrap();
+        prime_sends(&fx, user, QUOTA_LIMIT - 1);
+        fx.gate.register_send_result(user, None, DeliveryStatus::Warned, &SendOutcome::Sent { message_id: 2, chunks: 3 });
+        assert_eq!(fx.gate.contacts.get(user).unwrap().consecutive_sends, 12);
+        assert_eq!(fx.gate.reserve(user), Decision::Buffer { reason: BlockedReason::Quota10 });
+        let _ = std::fs::remove_dir_all(&fx.dir);
+    }
+
+    #[test]
+    fn uncertain_on_the_warn_slot_lands_on_ten_no_double_footer() {
+        let fx = fixture(true);
+        let user = "uc@im.wechat";
+        fx.gate.contacts.on_inbound(user, Some("U"), None, None).unwrap();
+        prime_sends(&fx, user, 9);
+        assert_eq!(fx.gate.reserve(user), Decision::Warn);
+        // An Uncertain on the Warn slot must consume the slot: count 10.
+        fx.gate.register_send_result(user, None, DeliveryStatus::Warned, &SendOutcome::Uncertain { chunks: 1 });
+        assert_eq!(fx.gate.contacts.get(user).unwrap().consecutive_sends, 10);
+        assert_eq!(
+            fx.gate.reserve(user),
+            Decision::Buffer { reason: BlockedReason::Quota10 },
+            "no second Warn footer once the window is spent"
+        );
+        let _ = std::fs::remove_dir_all(&fx.dir);
+    }
+
+    #[tokio::test]
+    async fn flush_respects_the_ten_limit_and_stops_with_quota10() {
+        // Backlog of 30 + an inbound reset (fresh limit): the flush sends
+        // the first 10 (the 10th with the footer, exactly once), then
+        // stops with Quota10 — entries 11+ remain Pending.
+        let fx = fixture(true);
+        let user = "fq@im.wechat";
+        for i in 0..30 {
+            fx.gate.buffer(user, "text", serde_json::json!({"text": format!("m{i}")}), "api", BlockedReason::Quota10, None, None, false).unwrap();
+        }
+        fx.gate.contacts.on_inbound(user, Some("U"), None, None).unwrap();
+        let texts: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+        let texts_out = texts.clone();
+        let mut sender = move |entry: PendingEntry| -> BoxFuture<'static, SendOutcome> {
+            texts_out.lock().unwrap().push(entry.payload["text"].as_str().unwrap().to_string());
+            Box::pin(async move { sent(100) })
+        };
+        let report = fx.gate.flush(user, 20, Duration::ZERO, &mut sender).await;
+        assert_eq!(report.flushed.len(), 10, "flush stops at the refilled limit");
+        assert_eq!(report.stopped_reason, Some(FlushStop::Quota10));
+        assert_eq!(fx.gate.pending.pending_for(user).len(), 20, "entries 11+ stay Pending");
+        assert_eq!(fx.gate.contacts.get(user).unwrap().consecutive_sends, 10);
+        let footers = texts.lock().unwrap().iter().filter(|t| t.ends_with(WARN_FOOTER)).count();
+        assert_eq!(footers, 1, "the Warn footer appears exactly once during flush");
+        assert_eq!(texts.lock().unwrap()[9], format!("m9\n{WARN_FOOTER}"), "footer rides the 10th flushed entry");
+        let _ = std::fs::remove_dir_all(&fx.dir);
+    }
+
+    #[test]
+    fn claim_request_id_is_atomic_at_the_serialization_point() {
+        let fx = fixture(true);
+        let fp = fingerprint("u", "t", "api");
+        assert_eq!(fx.gate.claim_request_id("r", &fp), IdemCheck::First);
+        // Second arrival while in flight: replay, never a re-claim.
+        match fx.gate.claim_request_id("r", &fp) {
+            IdemCheck::Replay(r) => assert!(r.in_flight, "in-flight intent replays"),
+            other => panic!("want replay, got {other:?}"),
+        }
+        // Same request_id, different payload → conflict even mid-flight.
+        assert_eq!(fx.gate.claim_request_id("r", "other-fp"), IdemCheck::Conflict);
+        // The final record overwrites the intent (in_flight cleared).
+        fx.gate.record_request_id("r", &fp, DeliveryStage::Direct { message_id: 9 }, false);
+        match fx.gate.claim_request_id("r", &fp) {
+            IdemCheck::Replay(r) => {
+                assert!(!r.in_flight);
+                assert_eq!(r.stage, DeliveryStage::Direct { message_id: 9 });
+            }
+            other => panic!("want replay, got {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&fx.dir);
+    }
+
+    #[tokio::test]
+    async fn pending_session_id_spans_the_buffer_window_and_clears_on_drain() {
+        let fx = fixture(true);
+        let user = "ps@im.wechat";
+        fx.gate.buffer(user, "text", serde_json::json!({"text": "1"}), "api", BlockedReason::Quota10, None, None, false).unwrap();
+        let id1 = fx.gate.contacts.get(user).unwrap().pending_session_id.clone().expect("session id set on first buffer");
+        assert!(id1.starts_with("ofs_"), "yuuouu shape ofs_<epoch>_<hex8>: {id1}");
+        fx.gate.buffer(user, "text", serde_json::json!({"text": "2"}), "api", BlockedReason::Quota10, None, None, false).unwrap();
+        let id2 = fx.gate.contacts.get(user).unwrap().pending_session_id.clone().unwrap();
+        assert_eq!(id1, id2, "two buffers in the same window share the id");
+        // Drain clears it.
+        let sender = box_sender(VecDeque::from(vec![sent(1), sent(2)]));
+        fx.gate.flush(user, 10, Duration::ZERO, sender).await;
+        assert_eq!(fx.gate.pending.pending_for(user).len(), 0);
+        assert_eq!(fx.gate.contacts.get(user).unwrap().pending_session_id, None, "drain clears the session id");
+        let _ = std::fs::remove_dir_all(&fx.dir);
+    }
+
+    #[test]
+    fn sweep_prunes_old_terminal_entries() {
         let now: u64 = 1_800_000_000;
+        let fx = fixture_with_ttl(true, 72);
+        let user = "pr@im.wechat";
+        // created_at is the prune basis (updated_at is re-stamped by the
+        // store on every mutation, so all four entries pin it here).
+        let pin = |fx: &Fixture, id: &str, created_at: u64| {
+            fx.gate.pending.update(id, move |e| { e.created_at = created_at; true }).unwrap();
+        };
+        // Fresh pending survives; old Pulled/Discarded vanish; fresh
+        // Pulled survives (the 168 h window counts from entry age).
+        let fresh_pending = fx.gate.buffer(user, "text", serde_json::json!({"text": "fresh"}), "api", BlockedReason::Quota10, None, None, false).unwrap();
+        pin(&fx, &fresh_pending.id, now - 60);
+        let old_pulled = fx.gate.buffer(user, "text", serde_json::json!({"text": "old-pulled"}), "api", BlockedReason::Quota10, None, None, false).unwrap();
+        fx.gate.register_send_result(user, Some(&old_pulled.id), DeliveryStatus::Normal, &sent(1));
+        pin(&fx, &old_pulled.id, now - 169 * 3600);
+        let old_discarded = fx.gate.buffer(user, "text", serde_json::json!({"text": "old-disc"}), "api", BlockedReason::Quota10, None, None, false).unwrap();
+        fx.gate.pending.update(&old_discarded.id, |e| { e.state = PendingState::Discarded; true }).unwrap();
+        pin(&fx, &old_discarded.id, now - 170 * 3600);
+        let fresh_pulled = fx.gate.buffer(user, "text", serde_json::json!({"text": "new-pulled"}), "api", BlockedReason::Quota10, None, None, false).unwrap();
+        fx.gate.register_send_result(user, Some(&fresh_pulled.id), DeliveryStatus::Normal, &sent(2));
+        pin(&fx, &fresh_pulled.id, now - 60);
+        fx.gate.sweep_expired(now);
+        assert!(fx.gate.pending.get(&old_pulled.id).is_none(), "old Pulled pruned");
+        assert!(fx.gate.pending.get(&old_discarded.id).is_none(), "old Discarded pruned");
+        assert!(fx.gate.pending.get(&fresh_pending.id).is_some(), "fresh Pending stays");
+        assert!(fx.gate.pending.get(&fresh_pulled.id).is_some(), "fresh Pulled stays");
+        let _ = std::fs::remove_dir_all(&fx.dir);
+    }
+
+    #[test]
+    fn ttl_boundaries_and_disable() {
+        // Relative to real time so the terminal-state prune (168 h from
+        // the terminal transition) agrees with freshly stamped entries.
+        let now = unix_now();
         // Default 72 h normal class.
         let fx = fixture_with_ttl(true, 72);
         let user = "ttl@im.wechat";

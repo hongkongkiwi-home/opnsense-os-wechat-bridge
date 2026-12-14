@@ -139,9 +139,16 @@ impl ContactStore {
     /// status (Normal → Warned after the warning footer, → Buffering once
     /// sends start being buffered). Returns the new consecutive count.
     pub fn record_send(&self, user_id: &str, status: DeliveryStatus) -> std::io::Result<u32> {
+        self.record_sends(user_id, status, 1)
+    }
+
+    /// Count `count` successful outbound sends in one go: one API call can
+    /// carry several upstream messages (4000-char chunks), and the reply
+    /// limit counts MESSAGES, not API calls. Returns the new count.
+    pub fn record_sends(&self, user_id: &str, status: DeliveryStatus, count: u32) -> std::io::Result<u32> {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let entry = inner.entry(user_id.to_string()).or_default();
-        entry.consecutive_sends = entry.consecutive_sends.saturating_add(1);
+        entry.consecutive_sends = entry.consecutive_sends.saturating_add(count);
         entry.delivery_status = status;
         let count = entry.consecutive_sends;
         let map = inner.clone();

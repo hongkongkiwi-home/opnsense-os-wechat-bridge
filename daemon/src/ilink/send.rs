@@ -25,10 +25,15 @@ pub const SEND_SPACING: Duration = Duration::from_millis(300);
 #[derive(Debug)]
 pub enum SendOutcome {
     /// Every chunk acked with a server message_id (last chunk's id).
-    Sent { message_id: u64 },
+    /// `chunks` is how many upstream MESSAGES the logical send consumed —
+    /// the reply-limit counter tracks messages, not API calls.
+    Sent { message_id: u64, chunks: u32 },
     /// Acked without message_id, or timed out — the server may have
     /// delivered; NEVER retry automatically (muse double-send rule).
-    Uncertain,
+    /// `chunks` is the conservative delivered-assumption: the WHOLE batch
+    /// counts against the reply limit, keeping the Warn footer
+    /// once-per-window even for chunked sends.
+    Uncertain { chunks: u32 },
     Failed(IlinkError),
 }
 
@@ -63,6 +68,9 @@ pub fn chunk_text(text: &str, limit: usize) -> Vec<String> {
 /// Send a (possibly chunked) text message. Reuses one `client_id` per batch
 /// (`<id>-n` per chunk) so server-side dedupe covers retries of the same
 /// logical send. Chunks are spaced `spacing` apart (WECHAT_SEND_SPACING_MS).
+/// `chunk_limit` is the per-chunk char cap (WECHAT_TEXT_CHUNK_LIMIT; the
+/// compiled default is [`TEXT_CHUNK_LIMIT`]).
+#[allow(clippy::too_many_arguments)] // explicit §sendmessage params; internal send path
 pub async fn send_text(
     t: &dyn Transport,
     headers: &IlinkHeaders,
@@ -71,8 +79,10 @@ pub async fn send_text(
     ctx: Option<&str>,
     client_id: &str,
     spacing: Duration,
+    chunk_limit: usize,
 ) -> SendOutcome {
-    let chunks = chunk_text(text, TEXT_CHUNK_LIMIT);
+    let chunks = chunk_text(text, chunk_limit);
+    let batch = chunks.len() as u32;
     if text.chars().count() > TEXT_CHUNK_WARN {
         log::warn!(
             "outbound text to {} is {} chars (warn threshold {TEXT_CHUNK_WARN})",
@@ -91,13 +101,16 @@ pub async fn send_text(
             format!("{client_id}-{}", i + 1)
         };
         match send_chunk(t, headers, to, chunk, ctx, &chunk_id).await {
-            SendOutcome::Sent { message_id } => last_id = Some(message_id),
+            SendOutcome::Sent { message_id, .. } => last_id = Some(message_id),
+            // Ambiguous mid-batch: the delivered-assumption counts the
+            // whole batch, not just the chunks acked so far.
+            SendOutcome::Uncertain { .. } => return SendOutcome::Uncertain { chunks: batch },
             other => return other,
         }
     }
     match last_id {
-        Some(id) => SendOutcome::Sent { message_id: id },
-        None => SendOutcome::Uncertain,
+        Some(id) => SendOutcome::Sent { message_id: id, chunks: batch },
+        None => SendOutcome::Uncertain { chunks: batch },
     }
 }
 
@@ -149,7 +162,7 @@ pub async fn send_envelope(
         let resp = match super::send(t, http, SEND_TIMEOUT).await {
             Ok(r) => r,
             // Ambiguous outcome — never auto-retry (muse rule).
-            Err(IlinkError::Timeout) => return SendOutcome::Uncertain,
+            Err(IlinkError::Timeout) => return SendOutcome::Uncertain { chunks: 1 },
             Err(e) => return SendOutcome::Failed(e),
         };
         let body: SendResp = match serde_json::from_slice(&resp.body) {
@@ -184,11 +197,11 @@ pub async fn send_envelope(
             return SendOutcome::Failed(err);
         }
         return match body.message_id {
-            Some(id) => SendOutcome::Sent { message_id: id.0 },
+            Some(id) => SendOutcome::Sent { message_id: id.0, chunks: 1 },
             // ret == 0 without message_id: silent server drop → uncertain.
             None => {
                 log::warn!("sendmessage acked without message_id (client_id {client_id})");
-                SendOutcome::Uncertain
+                SendOutcome::Uncertain { chunks: 1 }
             }
         };
     }
@@ -277,7 +290,7 @@ mod tests {
         let h = headers();
         let out = block_on(send_chunk(&t, &h, "peer", "hello", Some("ctx"), "cid-1"));
         match out {
-            SendOutcome::Sent { message_id } => assert_eq!(message_id, 18_446_744_073_709_551_500),
+            SendOutcome::Sent { message_id, .. } => assert_eq!(message_id, 18_446_744_073_709_551_500),
             other => panic!("want Sent, got {other:?}"),
         }
         // Envelope on the wire carries the context token.
@@ -291,7 +304,7 @@ mod tests {
         let t = FakeTransport::new(vec![json_resp(&serde_json::json!({"ret":0,"errmsg":""}))]);
         let h = headers();
         let out = block_on(send_chunk(&t, &h, "peer", "hello", Some("ctx"), "cid-1"));
-        assert!(matches!(out, SendOutcome::Uncertain));
+        assert!(matches!(out, SendOutcome::Uncertain { .. }));
         assert_eq!(t.request_count(), 1);
     }
 
@@ -300,7 +313,7 @@ mod tests {
         let t = FakeTransport::new(vec![Scripted::Timeout]);
         let h = headers();
         let out = block_on(send_chunk(&t, &h, "peer", "hello", Some("ctx"), "cid-1"));
-        assert!(matches!(out, SendOutcome::Uncertain));
+        assert!(matches!(out, SendOutcome::Uncertain { .. }));
         // Exactly one request: no auto-retry on ambiguous outcome.
         assert_eq!(t.request_count(), 1);
     }
@@ -376,9 +389,12 @@ mod tests {
             json_resp(&serde_json::json!({"ret":0,"errmsg":"","message_id":22})),
         ]);
         let h = headers();
-        let out = block_on(send_text(&t, &h, "peer", &text, Some("ctx"), "batch-1", Duration::ZERO));
+        let out = block_on(send_text(&t, &h, "peer", &text, Some("ctx"), "batch-1", Duration::ZERO, 4000));
         match out {
-            SendOutcome::Sent { message_id } => assert_eq!(message_id, 22),
+            SendOutcome::Sent { message_id, chunks } => {
+                assert_eq!(message_id, 22);
+                assert_eq!(chunks, 2, "the batch counts both upstream messages");
+            }
             other => panic!("want Sent, got {other:?}"),
         }
         assert_eq!(t.request(0).body_json()["msg"]["client_id"], serde_json::json!("batch-1-1"));
@@ -389,7 +405,7 @@ mod tests {
             json_resp(&serde_json::json!({"ret":0,"errmsg":"","message_id":11})),
             json_resp(&serde_json::json!({"ret":-1,"errmsg":"boom"})),
         ]);
-        let out2 = block_on(send_text(&t2, &h, "peer", &text, Some("ctx"), "batch-2", Duration::ZERO));
+        let out2 = block_on(send_text(&t2, &h, "peer", &text, Some("ctx"), "batch-2", Duration::ZERO, 4000));
         assert!(matches!(out2, SendOutcome::Failed(_)));
         assert_eq!(t2.request_count(), 2);
     }
@@ -405,7 +421,7 @@ mod tests {
         let h = headers();
         let out = block_on(send_chunk(&t, &h, "peer", "hello", Some("ctx"), "cid-1"));
         match out {
-            SendOutcome::Sent { message_id } => assert_eq!(message_id, 5),
+            SendOutcome::Sent { message_id, .. } => assert_eq!(message_id, 5),
             other => panic!("want Sent after tokenless retry, got {other:?}"),
         }
         // First attempt carried the ctx; the retry dropped it (same client_id).
@@ -442,7 +458,7 @@ mod tests {
             json_resp(&serde_json::json!({"ret":0,"message_id":2})),
         ]);
         let h = headers();
-        let out = block_on(send_text(&t, &h, "peer", &text, None, "batch", spacing));
+        let out = block_on(send_text(&t, &h, "peer", &text, None, "batch", spacing, 4000));
         assert!(matches!(out, SendOutcome::Sent { .. }));
         let gap = t.request(1).sent_at - t.request(0).sent_at;
         assert!(
@@ -452,7 +468,7 @@ mod tests {
         // Single-chunk sends never sleep.
         let t2 = FakeTransport::new(vec![json_resp(&serde_json::json!({"ret":0,"message_id":3}))]);
         let started = std::time::Instant::now();
-        let out2 = block_on(send_text(&t2, &h, "peer", "short", None, "batch", spacing));
+        let out2 = block_on(send_text(&t2, &h, "peer", "short", None, "batch", spacing, 4000));
         assert!(matches!(out2, SendOutcome::Sent { .. }));
         assert!(started.elapsed() < spacing, "single chunk must not sleep");
     }
@@ -465,8 +481,53 @@ mod tests {
         ))]);
         let h = headers();
         let text = "x".repeat(2000);
-        let out = block_on(send_text(&t, &h, "peer", &text, None, "cid", Duration::ZERO));
+        let out = block_on(send_text(&t, &h, "peer", &text, None, "cid", Duration::ZERO, 4000));
         assert!(matches!(out, SendOutcome::Sent { .. }));
+    }
+
+    #[test]
+    fn chunk_limit_knob_chunks_below_the_default() {
+        // A configured limit of 50 chunks a 120-char text into 3 messages.
+        let text = "a".repeat(120);
+        let t = FakeTransport::new(vec![
+            json_resp(&serde_json::json!({"ret":0,"message_id":1})),
+            json_resp(&serde_json::json!({"ret":0,"message_id":2})),
+            json_resp(&serde_json::json!({"ret":0,"message_id":3})),
+        ]);
+        let h = headers();
+        let out = block_on(send_text(&t, &h, "peer", &text, None, "cid", Duration::ZERO, 50));
+        match out {
+            SendOutcome::Sent { chunks, .. } => assert_eq!(chunks, 3),
+            other => panic!("want Sent, got {other:?}"),
+        }
+        assert_eq!(t.request_count(), 3);
+        let lens: Vec<usize> = (0..3)
+            .map(|i| {
+                t.request(i).body_json()["msg"]["item_list"][0]["text_item"]["text"]
+                    .as_str()
+                    .unwrap()
+                    .chars()
+                    .count()
+            })
+            .collect();
+        assert_eq!(lens, vec![50, 50, 20]);
+    }
+
+    #[test]
+    fn uncertain_mid_batch_counts_the_whole_batch() {
+        // Chunk 2 of 3 times out: the delivered-assumption counts all 3.
+        let text = "a".repeat(8001);
+        let t = FakeTransport::new(vec![
+            json_resp(&serde_json::json!({"ret":0,"message_id":1})),
+            Scripted::Timeout,
+        ]);
+        let h = headers();
+        let out = block_on(send_text(&t, &h, "peer", &text, None, "cid", Duration::ZERO, 4000));
+        match out {
+            SendOutcome::Uncertain { chunks } => assert_eq!(chunks, 3, "whole batch counts"),
+            other => panic!("want Uncertain, got {other:?}"),
+        }
+        assert_eq!(t.request_count(), 2, "no auto-retry after the ambiguous chunk");
     }
 
     #[test]
