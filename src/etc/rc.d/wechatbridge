@@ -1,0 +1,44 @@
+#!/bin/sh
+
+# PROVIDE: wechatbridge
+# REQUIRE: LOGIN
+# KEYWORD: shutdown
+
+. /etc/rc.subr
+
+name=wechatbridge
+desc="WeChat iLink bridge daemon"
+rcvar=wechatbridge_enable
+
+load_rc_config $name
+
+: ${wechatbridge_enable:=NO}
+: ${wechatbridge_data_dir:=/var/db/wechat-bridge}
+
+pidfile=/var/run/wechatbridge.pid
+procname=/usr/local/bin/wechatbridge-daemon
+
+start_cmd=wechatbridge_start
+stop_postcmd=wechatbridge_stop_postcmd
+
+# The WECHAT_* daemon environment is rendered by the OPNsense template into
+# /etc/rc.conf.d/wechatbridge as exported variables (one export per value so
+# values containing spaces survive intact); sourcing rc.conf.d above makes
+# them part of this shell, and daemon(8) passes them to the child.
+
+wechatbridge_start()
+{
+    if [ ! -d "${wechatbridge_data_dir}" ]; then
+        mkdir -p -m 700 "${wechatbridge_data_dir}"
+    fi
+    # session store / journal / token files get no world bits
+    umask 077
+    /usr/sbin/daemon -r -S -T ${name} -p ${pidfile} ${procname}
+}
+
+wechatbridge_stop_postcmd()
+{
+    rm -f "${pidfile}" >/dev/null 2>&1 || true
+}
+
+run_rc_command "$1"

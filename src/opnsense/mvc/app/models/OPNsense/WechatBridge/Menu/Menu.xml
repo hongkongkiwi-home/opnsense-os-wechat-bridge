@@ -1,0 +1,7 @@
+<menu>
+    <Services>
+        <WechatBridge VisibleName="WeChat Bridge" cssClass="fa fa-comments fa-fw">
+            <Index VisibleName="WeChat Bridge" url="/ui/wechatbridge/index" Order="10"/>
+        </WechatBridge>
+    </Services>
+</menu>

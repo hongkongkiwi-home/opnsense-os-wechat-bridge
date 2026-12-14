@@ -1,0 +1,142 @@
+<model>
+    <mount>//OPNsense/WechatBridge/general</mount>
+    <version>1.0.0</version>
+    <description>WeChat Bridge daemon settings</description>
+    <items>
+        <enabled type="BooleanField">
+            <Default>0</Default>
+            <Required>Y</Required>
+        </enabled>
+        <listen_address type="TextField">
+            <Default>0.0.0.0</Default>
+            <Required>Y</Required>
+            <Mask>/^[0-9a-fA-F.:]{1,45}$/</Mask>
+            <ValidationMessage>Listen address must be an IPv4 or IPv6 address.</ValidationMessage>
+        </listen_address>
+        <listen_port type="PortField">
+            <Default>9511</Default>
+            <Required>Y</Required>
+        </listen_port>
+        <data_dir type="TextField">
+            <Default>/var/db/wechat-bridge</Default>
+            <Required>Y</Required>
+            <Mask>/^\/[A-Za-z0-9._\-\/]+$/</Mask>
+            <ValidationMessage>Data directory must be an absolute path.</ValidationMessage>
+        </data_dir>
+        <log_level type="OptionField">
+            <Default>info</Default>
+            <Required>Y</Required>
+            <OptionValues>
+                <error>error</error>
+                <warn>warn</warn>
+                <info>info</info>
+                <debug>debug</debug>
+            </OptionValues>
+            <ValidationMessage>Log level must be one of error, warn, info or debug.</ValidationMessage>
+        </log_level>
+        <webhook_url type="TextField">
+            <Required>N</Required>
+            <Mask>/^(https?:\/\/)?[A-Za-z0-9.\-:\/_?%&amp;=]{0,512}$/</Mask>
+            <ValidationMessage>Webhook URL must be a valid http(s) URL.</ValidationMessage>
+        </webhook_url>
+        <webhook_secret type="TextField">
+            <Required>N</Required>
+            <Mask>/^[A-Za-z0-9]{0,128}$/</Mask>
+            <ValidationMessage>Webhook secret must be alphanumeric.</ValidationMessage>
+        </webhook_secret>
+        <allowed_cidr type="TextField">
+            <Required>N</Required>
+            <Mask>/^[0-9a-fA-F.:,\/ ]{0,512}$/</Mask>
+            <ValidationMessage>Allowed CIDRs must be a comma-separated list of networks (e.g. 192.168.1.0/24).</ValidationMessage>
+        </allowed_cidr>
+        <allowed_senders type="TextField">
+            <Required>N</Required>
+            <Mask>/^[A-Za-z0-9_@.\-, ]{0,512}$/</Mask>
+            <ValidationMessage>Allowed senders must be a comma-separated list of WeChat user IDs.</ValidationMessage>
+        </allowed_senders>
+        <markdown_mode type="OptionField">
+            <Default>raw</Default>
+            <Required>Y</Required>
+            <OptionValues>
+                <raw>raw</raw>
+                <strip>strip</strip>
+            </OptionValues>
+            <ValidationMessage>Markdown mode must be raw or strip.</ValidationMessage>
+        </markdown_mode>
+        <auto_flush type="BooleanField">
+            <Default>1</Default>
+            <Required>Y</Required>
+        </auto_flush>
+        <text_chunk_limit type="IntegerField">
+            <Default>4000</Default>
+            <MinimumValue>200</MinimumValue>
+            <MaximumValue>16000</MaximumValue>
+            <Required>Y</Required>
+            <ValidationMessage>Text chunk limit must be between 200 and 16000 characters.</ValidationMessage>
+        </text_chunk_limit>
+        <send_spacing_ms type="IntegerField">
+            <Default>300</Default>
+            <MinimumValue>0</MinimumValue>
+            <MaximumValue>60000</MaximumValue>
+            <Required>Y</Required>
+            <ValidationMessage>Send spacing must be between 0 and 60000 milliseconds.</ValidationMessage>
+        </send_spacing_ms>
+        <message_retention type="IntegerField">
+            <Default>500</Default>
+            <MinimumValue>10</MinimumValue>
+            <MaximumValue>100000</MaximumValue>
+            <Required>Y</Required>
+            <ValidationMessage>Message retention must be between 10 and 100000.</ValidationMessage>
+        </message_retention>
+        <builtin_commands type="BooleanField">
+            <Default>0</Default>
+            <Required>Y</Required>
+        </builtin_commands>
+        <pending_ttl_hours type="IntegerField">
+            <Default>72</Default>
+            <MinimumValue>0</MinimumValue>
+            <MaximumValue>8760</MaximumValue>
+            <Required>Y</Required>
+            <ValidationMessage>Pending TTL must be between 0 and 8760 hours (0 disables sweeping).</ValidationMessage>
+        </pending_ttl_hours>
+        <notify_target type="TextField">
+            <Required>N</Required>
+            <Mask>/^[A-Za-z0-9_@.\-]{0,64}$/</Mask>
+            <ValidationMessage>Notify target must be a WeChat contact name or user ID.</ValidationMessage>
+        </notify_target>
+        <mcp_enabled type="BooleanField">
+            <Default>0</Default>
+            <Required>Y</Required>
+        </mcp_enabled>
+        <mcp_preset type="OptionField">
+            <Default>full</Default>
+            <Required>Y</Required>
+            <OptionValues>
+                <readonly>readonly</readonly>
+                <agent>agent</agent>
+                <full>full</full>
+            </OptionValues>
+            <ValidationMessage>MCP preset must be readonly, agent or full.</ValidationMessage>
+        </mcp_preset>
+        <mcp_tools type="TextField">
+            <Required>N</Required>
+            <Mask>/^[A-Za-z0-9_,\- ]{0,512}$/</Mask>
+            <ValidationMessage>MCP tools must be a comma-separated list of tool names.</ValidationMessage>
+        </mcp_tools>
+        <mcp_allowed_cidr type="TextField">
+            <Required>N</Required>
+            <Mask>/^[0-9a-fA-F.:,\/ ]{0,512}$/</Mask>
+            <ValidationMessage>MCP allowed CIDRs must be a comma-separated list of networks.</ValidationMessage>
+        </mcp_allowed_cidr>
+        <ilink_base_url type="TextField">
+            <Required>N</Required>
+            <Mask>/^(https?:\/\/)?[A-Za-z0-9.\-:\/]{0,255}$/</Mask>
+            <ValidationMessage>iLink base URL must be a valid http(s) URL.</ValidationMessage>
+        </ilink_base_url>
+        <ilink_cdn_base_url type="TextField">
+            <Required>N</Required>
+            <Mask>/^(https?:\/\/)?[A-Za-z0-9.\-:\/]{0,255}$/</Mask>
+            <ValidationMessage>iLink CDN base URL must be a valid http(s) URL.</ValidationMessage>
+        </ilink_cdn_base_url>
+    </items>
+</model>

@@ -1,0 +1,140 @@
+<form>
+    <field>
+        <id>general.enabled</id>
+        <label>Enable WeChat Bridge</label>
+        <type>checkbox</type>
+        <help>Master switch for the WeChat bridge daemon and its REST/SSE/MCP API.</help>
+    </field>
+    <field>
+        <id>general.listen_address</id>
+        <label>Listen Address</label>
+        <type>text</type>
+        <help>Address the API binds to. 0.0.0.0 exposes it on all interfaces (token authentication still required).</help>
+    </field>
+    <field>
+        <id>general.listen_port</id>
+        <label>Listen Port</label>
+        <type>text</type>
+        <help>Default is 9511.</help>
+    </field>
+    <field>
+        <id>general.data_dir</id>
+        <label>Data Directory</label>
+        <type>text</type>
+        <help>Directory holding the linked-device session store and API token (default /var/db/wechat-bridge).</help>
+    </field>
+    <field>
+        <id>general.log_level</id>
+        <label>Log Level</label>
+        <type>dropdown</type>
+        <help>Syslog verbosity for the daemon (default info).</help>
+    </field>
+    <field>
+        <id>general.webhook_url</id>
+        <label>Webhook URL</label>
+        <type>text</type>
+        <help>Optional. Every bridge event (message received, login progress) is POSTed here as signed JSON.</help>
+    </field>
+    <field>
+        <id>general.webhook_secret</id>
+        <label>Webhook Secret</label>
+        <type>text</type>
+        <help>Optional. HMAC-SHA256 secret for the webhook signature header. Defaults to the API token when empty.</help>
+    </field>
+    <field>
+        <id>general.allowed_cidr</id>
+        <label>Allowed CIDRs</label>
+        <type>text</type>
+        <help>Optional. Comma-separated CIDR allow-list for API clients (e.g. 192.168.1.0/24,10.0.0.5). Empty allows all.</help>
+    </field>
+    <field>
+        <id>general.allowed_senders</id>
+        <label>Allowed Senders</label>
+        <type>text</type>
+        <help>Optional. Comma-separated WeChat user IDs. When set, only inbound messages from these senders are forwarded to the API/webhooks. Empty forwards all.</help>
+    </field>
+    <field>
+        <id>general.markdown_mode</id>
+        <label>Markdown Mode</label>
+        <type>dropdown</type>
+        <help>raw keeps outbound text untouched; strip removes markdown syntax before sending.</help>
+    </field>
+    <field>
+        <id>general.auto_flush</id>
+        <label>Auto Flush</label>
+        <type>checkbox</type>
+        <help>When a buffered message queue exists for a contact (the 10-message limit), flush it as soon as that contact replies.</help>
+    </field>
+    <field>
+        <id>general.text_chunk_limit</id>
+        <label>Text Chunk Limit</label>
+        <type>text</type>
+        <help>Outbound texts longer than this many characters are split into chunks (200-16000, default 4000).</help>
+    </field>
+    <field>
+        <id>general.send_spacing_ms</id>
+        <label>Send Spacing (ms)</label>
+        <type>text</type>
+        <help>Minimum spacing between outbound sends in milliseconds (default 300).</help>
+    </field>
+    <field>
+        <id>general.message_retention</id>
+        <label>Message Retention</label>
+        <type>text</type>
+        <help>How many received messages to keep for the /api/v1/messages endpoint (10-100000, default 500).</help>
+    </field>
+    <field>
+        <id>general.builtin_commands</id>
+        <label>Builtin Commands</label>
+        <type>checkbox</type>
+        <help>Handle /help /uid /pull /status sent from WeChat. Off by default.</help>
+    </field>
+    <field>
+        <id>general.pending_ttl_hours</id>
+        <label>Pending TTL (hours)</label>
+        <type>text</type>
+        <help>Hours a buffered outbound message waits for a reply before it is discarded (default 72; 0 disables sweeping).</help>
+    </field>
+    <field>
+        <id>general.notify_target</id>
+        <label>Notify Target</label>
+        <type>text</type>
+        <help>Default recipient for configctl wechatbridge.notify (contact name or user ID). Used by cron jobs and scripts to push alerts to WeChat.</help>
+    </field>
+    <field>
+        <id>general.mcp_enabled</id>
+        <label>Enable MCP Endpoint</label>
+        <type>checkbox</type>
+        <help>Expose an MCP (Model Context Protocol) JSON-RPC server at POST /mcp for downstream AI agents, with its own token (data_dir/mcp-token) and permission preset.</help>
+    </field>
+    <field>
+        <id>general.mcp_preset</id>
+        <label>MCP Permission Preset</label>
+        <type>dropdown</type>
+        <help>readonly exposes status/contacts/messages; agent adds send/pull; full adds QR login/logout and webhooks. Narrow this for untrusted agents.</help>
+    </field>
+    <field>
+        <id>general.mcp_tools</id>
+        <label>MCP Tool Allow-List</label>
+        <type>text</type>
+        <help>Optional. Comma-separated explicit tool names; overrides the preset entirely when set.</help>
+    </field>
+    <field>
+        <id>general.mcp_allowed_cidr</id>
+        <label>MCP Allowed CIDRs</label>
+        <type>text</type>
+        <help>Optional. Separate CIDR allow-list for the MCP endpoint; falls back to Allowed CIDRs when empty.</help>
+    </field>
+    <field>
+        <id>general.ilink_base_url</id>
+        <label>iLink Base URL (advanced)</label>
+        <type>text</type>
+        <help>Advanced. Override the Tencent iLink API base; QR confirm may return a different host automatically.</help>
+    </field>
+    <field>
+        <id>general.ilink_cdn_base_url</id>
+        <label>iLink CDN Base URL (advanced)</label>
+        <type>text</type>
+        <help>Advanced. Override the iLink CDN base used for media upload/download.</help>
+    </field>
+</form>

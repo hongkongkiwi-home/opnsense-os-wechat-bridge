@@ -1,0 +1,9 @@
+<acl>
+    <page-services-wechatbridge>
+        <name>Services: WeChat Bridge</name>
+        <patterns>
+            <pattern>ui/wechatbridge/*</pattern>
+            <pattern>api/wechatbridge/*</pattern>
+        </patterns>
+    </page-services-wechatbridge>
+</acl>
