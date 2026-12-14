@@ -214,7 +214,7 @@ pub(crate) async fn send_text_core(state: &SharedState, body: SendBody) -> Respo
 }
 
 /// One multicast result entry (single targets use the full response shape).
-fn send_result_json(resp: SendResponse, to: &str) -> Value {
+pub(crate) fn send_result_json(resp: SendResponse, to: &str) -> Value {
     match &resp {
         SendResponse::Direct { message_id, stage } => json!({
             "ok": true,
@@ -404,15 +404,18 @@ impl<S: Send + Sync> FromRequest<S> for MediaBody {
             .unwrap_or("")
             .to_string();
         if content_type.starts_with("multipart/form-data") {
-            return multipart_body(req, state).await.map(|p| MediaBody(Ok(p)));
+            return multipart_body(req, state, String::new())
+                .await
+                .map(|p| MediaBody(Ok(p)));
         }
         json_body(req).await.map(|p| MediaBody(Ok(p)))
     }
 }
 
 /// JSON b64 shape: `{to, image_b64|video_b64|file_b64, file_name?, text?,
-/// request_id?, allow_buffer?}`.
-async fn json_body(req: Request<axum::body::Body>) -> Result<MediaPayload, Response> {
+/// request_id?, allow_buffer?}` (compat also accepts the yuuouu
+/// `image`/`video`/`file` keys).
+pub(crate) async fn json_body(req: Request<axum::body::Body>) -> Result<MediaPayload, Response> {
     // Read at most the media cap + base64 expansion + JSON overhead
     // (B64_BODY_MAX_BYTES, shared with the MCP body limit).
     let bytes = match axum::body::to_bytes(req.into_body(), B64_BODY_MAX_BYTES).await {
@@ -421,16 +424,21 @@ async fn json_body(req: Request<axum::body::Body>) -> Result<MediaPayload, Respo
     };
     #[derive(Deserialize)]
     struct JsonMedia {
+        #[serde(default)]
         to: String,
         #[serde(
             default,
             alias = "image_b64",
             alias = "video_b64",
             alias = "file_b64",
+            // yuuouu compat keys (`/api/send_image` JSON style).
+            alias = "image",
+            alias = "video",
+            alias = "file",
             alias = "b64"
         )]
         data_b64: Option<String>,
-        #[serde(default)]
+        #[serde(default, alias = "filename")]
         file_name: Option<String>,
         #[serde(default)]
         text: Option<String>,
@@ -479,10 +487,13 @@ fn push_capped(buf: &mut Vec<u8>, chunk: &[u8], cap: usize) -> Result<(), String
 }
 
 /// multipart `to`, `<kind>` (binary), optional `file_name`, `text`,
-/// `request_id`, `allow_buffer` (§API).
-async fn multipart_body<S: Send + Sync>(
+/// `request_id`, `allow_buffer` (§API). `to_fallback` covers the compat
+/// raw/query style where the target rides on `?to=`; an empty result still
+/// errors.
+pub(crate) async fn multipart_body<S: Send + Sync>(
     req: Request<axum::body::Body>,
     state: &S,
+    to_fallback: String,
 ) -> Result<MediaPayload, Response> {
     let mut multipart = match Multipart::from_request(req, state).await {
         Ok(m) => m,
@@ -553,6 +564,9 @@ async fn multipart_body<S: Send + Sync>(
             }
             _ => {} // unknown fields ignored (tolerant parsing)
         }
+    }
+    if to.is_empty() {
+        to = to_fallback;
     }
     if to.is_empty() {
         return Err(err_resp(StatusCode::BAD_REQUEST, "to is required"));

@@ -5,6 +5,7 @@
 //! values onto HTTP in one place (`api::send`) so engine evolution stays local.
 
 pub mod auth;
+pub mod compat;
 pub mod events;
 pub mod media;
 pub mod messages;
@@ -148,8 +149,10 @@ pub(crate) fn err_resp(status: StatusCode, error: impl std::fmt::Display) -> Res
     (status, Json(err_body(error))).into_response()
 }
 
-/// Router: `/healthz`, `/ui`, `/media/*`, the whole `/api/v1` scope and —
-/// when MCP is enabled — the permission-gated `POST /mcp` endpoint, which
+/// Router: `/healthz`, `/ui`, `/media/*`, the whole `/api/v1` scope, the
+/// yuuouu-compatible `/api` scope (§Task 4.1 — same CIDR layer; its own
+/// token layer exempts exactly `GET /api/status`) and — when MCP is
+/// enabled — the permission-gated `POST /mcp` endpoint. The MCP endpoint
 /// brings its own token + CIDR gate (a separate secret from the REST API)
 /// and therefore mounts OUTSIDE the global CIDR layer.
 pub fn router(state: SharedState) -> Router {
@@ -182,12 +185,18 @@ pub fn router(state: SharedState) -> Router {
             state.clone(),
             auth::auth,
         ));
+    // yuuouu-compatible /api scope (§Task 4.1): token-gated except
+    // GET /api/status (see compat.rs). Mounted before the shared CIDR layer
+    // so both /api/v1 and /api sit behind it; matchit resolves the more
+    // specific /api/v1 nest first (static segment priority).
+    let compat = compat::compat_router(state.clone());
     let core = Router::new()
         .route("/healthz", get(healthz))
         .route("/media/{*file}", get(media::serve))
         .route("/ui", get(webui_page))
         .route("/ui/", get(webui_page))
         .nest("/api/v1", api)
+        .nest("/api", compat)
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             auth::cidr_check,
