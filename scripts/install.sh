@@ -47,4 +47,4 @@ echo "==> Registering plugin with OPNsense (configd, migrations, templates, cach
 [ -f /usr/local/etc/rc.configure_plugins ] && /usr/local/etc/rc.configure_plugins POST_INSTALL
 /usr/local/etc/rc.syshook.d/start/92-wechatbridge
 
-echo "==> Done! Open OPNsense GUI -> Services -> WeChat Bridge"
+echo "==> Done! Open OPNsense GUI -> Services -> Messaging Bridges -> WeChat"

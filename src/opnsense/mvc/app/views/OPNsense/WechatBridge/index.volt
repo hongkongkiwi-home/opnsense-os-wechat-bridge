@@ -1,846 +1,724 @@
-{# OPNsense WeChat Bridge (os-wechat-bridge) #}
 <style>
-.wx-header {
-    display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center;
-    gap: 12px; margin-bottom: 14px;
+#wx-bridge {
+    --line: rgba(128, 138, 150, .32);
+    container-type: inline-size;
+    font-variant-numeric: tabular-nums;
+    overflow-wrap: anywhere;
 }
-.wx-title-wrap { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-width: 0; }
-.wx-title { margin: 0; font-size: 20px; font-weight: 700; display: inline-flex; align-items: center; gap: 8px; }
-.wx-title i { color: #22c55e; }
-.wx-actions { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
-
-.wx-badge {
-    display: inline-flex; align-items: center; gap: 6px; padding: 3px 9px; border-radius: 999px;
-    font-size: 11.5px; font-weight: 600; line-height: 1.3; white-space: nowrap;
+#wx-bridge .bridge-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+#wx-bridge .bridge-head { justify-content: space-between; padding: 16px 18px; gap: 12px; }
+#wx-bridge h3, #wx-bridge h4 { margin: 0; line-height: 1.4; font-family: inherit; font-weight: 600; }
+#wx-bridge h3 { font-size: 19px; }
+#wx-bridge h4 { font-size: 16px; margin-bottom: 12px; }
+#wx-bridge .bridge-brand { color: #148454; font-size: 24px; }
+#wx-bridge .bridge-status {
+    display: inline-flex; gap: 7px; align-items: center; border: 1px solid var(--line);
+    padding: 4px 10px; border-radius: 16px; font-size: 13px; font-weight: 600;
 }
-.wx-badge-ok { background: rgba(34, 197, 94, 0.16); color: #22c55e; border: 1px solid rgba(34, 197, 94, 0.38); }
-.wx-badge-warn { background: rgba(245, 158, 11, 0.16); color: #f59e0b; border: 1px solid rgba(245, 158, 11, 0.40); }
-.wx-badge-err { background: rgba(239, 68, 68, 0.16); color: #ef4444; border: 1px solid rgba(239, 68, 68, 0.40); }
-.wx-badge-info { background: rgba(56, 189, 248, 0.16); color: #38bdf8; border: 1px solid rgba(56, 189, 248, 0.38); }
-.wx-badge-muted { background: rgba(148, 163, 184, 0.12); color: #9ca3af; border: 1px solid rgba(148, 163, 184, 0.28); }
-.wx-dot { width: 7px; height: 7px; border-radius: 50%; display: inline-block; flex-shrink: 0; background: currentColor; }
-.wx-dot.ok { box-shadow: 0 0 0 3px rgba(34, 197, 94, 0.22); }
-.wx-dot.warn { box-shadow: 0 0 0 3px rgba(245, 158, 11, 0.24); }
-.wx-dot.err { box-shadow: 0 0 0 3px rgba(239, 68, 68, 0.24); }
-.wx-dot.muted { opacity: 0.7; }
-
-.wx-chip {
-    font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11.5px;
-    padding: 3px 9px; border-radius: 999px;
-    background: rgba(148, 163, 184, 0.12); border: 1px solid rgba(148, 163, 184, 0.28);
+#wx-bridge .bridge-status::before {
+    content: ""; width: 9px; height: 9px; border-radius: 50%; background: var(--indicator, #8594a4);
 }
-.wx-mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
-
-.wx-cards {
-    display: grid; grid-template-columns: repeat(4, minmax(0, 1fr));
-    gap: 12px; margin-bottom: 16px; font-variant-numeric: tabular-nums;
+#wx-bridge [data-tone="ok"] { --indicator: #15945a; background: rgba(22, 163, 95, .09); }
+#wx-bridge [data-tone="warn"] { --indicator: #db8c0b; background: rgba(219, 140, 11, .09); }
+#wx-bridge [data-tone="error"] { --indicator: #d64545; background: rgba(214, 69, 69, .09); }
+#wx-bridge .nav-tabs { padding-left: 12px; display: flex; flex-wrap: wrap; }
+#wx-bridge .nav-tabs > li > a { padding: 10px 14px; }
+#wx-bridge .nav-tabs .active > a { font-weight: 600; box-shadow: inset 0 3px #d34b16; }
+#wx-bridge .tab-pane { padding: 20px; }
+#wx-bridge .bridge-grid { display: grid; grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); gap: 24px; }
+#wx-bridge .bridge-side { border-left: 1px solid var(--line); padding-left: 24px; }
+#wx-bridge .bridge-fields { display: grid; gap: 14px; min-width: 0; }
+#wx-bridge .bridge-fields .form-control { width: 100%; min-width: 0; max-width: none; }
+#wx-bridge .bridge-fields label { display: block; margin: 0 0 5px; }
+#wx-bridge .bridge-hint { font-size: 13px; line-height: 1.5; margin: 5px 0 0; }
+#wx-bridge .bridge-steps { padding-left: 20px; line-height: 1.55; margin-bottom: 16px; }
+#wx-bridge .bridge-steps li + li { margin-top: 6px; }
+#wx-bridge .bridge-qr { display: grid; grid-template-columns: 248px minmax(0, 1fr); align-items: center; gap: 24px; }
+#wx-bridge .bridge-frame {
+    aspect-ratio: 1; width: 100%; max-width: 248px; background: #fff; color: #485361;
+    border: 1px solid #cbd1d7; border-radius: 6px; display: grid; place-items: center;
+    padding: 8px; margin: auto; text-align: center;
 }
-@media (max-width: 1180px) { .wx-cards { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
-@media (max-width: 560px) { .wx-cards { grid-template-columns: 1fr; } }
-.wx-card {
-    border: 1px solid rgba(148, 163, 184, 0.24); border-radius: 8px;
-    padding: 13px 15px; background: rgba(148, 163, 184, 0.06);
-    min-width: 0; display: flex; flex-direction: column; gap: 6px;
+#wx-bridge .bridge-frame img { display: block; width: 100%; height: auto; }
+#wx-bridge .bridge-frame i { display: block; font-size: 52px; margin-bottom: 14px; }
+#wx-bridge .bridge-meta {
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(min(130px, 100%), 1fr)); gap: 14px;
+    border-top: 1px solid var(--line); padding: 14px 0 0; margin: 20px 0 0;
 }
-.wx-card-label {
-    font-size: 11px; font-weight: 700; text-transform: uppercase;
-    letter-spacing: 0.05em; opacity: 0.72; display: flex; align-items: center; gap: 6px;
+#wx-bridge .bridge-meta dt { font-size: 13px; font-weight: 400; margin-bottom: 3px; }
+#wx-bridge .bridge-meta dd { font-size: 15px; font-weight: 600; margin: 0; }
+#wx-bridge .bridge-list { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 9px 14px; }
+#wx-bridge .bridge-list dd { margin: 0; }
+#wx-bridge .bridge-rule { border-top: 1px solid var(--line); padding-top: 16px; margin-top: 16px; }
+#wx-bridge .bridge-side .bridge-hint { margin-bottom: 12px; }
+#wx-bridge .bridge-log {
+    margin: 14px 0 0; max-height: 55vh; overflow: auto; white-space: pre-wrap;
+    background: #18212c; color: #f0f4f8; border: 0; padding: 14px; font-size: 13px;
 }
-.wx-card-label i { color: #38bdf8; opacity: 0.9; }
-.wx-card-value {
-    font-size: 19px; font-weight: 700; line-height: 1.3;
-    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+#wx-bridge .alert {
+    background: rgba(90, 140, 190, .10); color: inherit; padding: 10px 14px;
+    border: 1px solid var(--line); border-left: 4px solid #4988c6;
 }
-.wx-card-sub {
-    font-size: 12px; opacity: 0.80; line-height: 1.35;
-    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-}
-
-.wx-alert-banner {
-    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
-    gap: 10px; padding: 10px 14px; border-radius: 8px; margin-bottom: 14px;
-    background: rgba(239, 68, 68, 0.12); border: 1px solid rgba(239, 68, 68, 0.38); color: #ef4444;
-}
-.wx-alert-body { display: flex; align-items: center; gap: 8px; font-weight: 600; font-size: 13px; min-width: 0; word-break: break-word; }
-
-.wx-section-card {
-    border: 1px solid rgba(148, 163, 184, 0.24); border-radius: 10px;
-    background: rgba(148, 163, 184, 0.04); padding: 16px; margin-bottom: 14px;
-}
-.wx-connect-card {
-    border: 1px solid rgba(34, 197, 94, 0.36); border-radius: 10px;
-    background: rgba(34, 197, 94, 0.05); padding: 16px; margin-bottom: 14px;
-}
-.wx-section-hdr {
-    display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center;
-    gap: 8px; margin-bottom: 12px; padding-bottom: 10px;
-    border-bottom: 1px solid rgba(148, 163, 184, 0.18);
-}
-.wx-section-hdr h4 { margin: 0; font-size: 14.5px; font-weight: 700; display: flex; align-items: center; gap: 8px; }
-.wx-section-hdr h4 i { color: #22c55e; }
-
-.wx-pair-grid { display: grid; grid-template-columns: 270px minmax(0, 1fr); gap: 20px; align-items: start; }
-@media (max-width: 768px) { .wx-pair-grid { grid-template-columns: 1fr; } }
-
-.wx-qr-stage { display: flex; flex-direction: column; align-items: center; gap: 8px; }
-.wx-qr-frame {
-    width: 248px; height: 248px; background: #ffffff; color: #475569;
-    padding: 14px; border-radius: 12px;
-    border: 1px solid rgba(148, 163, 184, 0.35);
-    box-shadow: 0 6px 18px rgba(0, 0, 0, 0.18);
-    display: flex; align-items: center; justify-content: center; text-align: center;
-}
-.wx-qr-placeholder { display: flex; flex-direction: column; align-items: center; gap: 8px; font-size: 12.5px; color: #475569; padding: 10px; }
-.wx-qr-placeholder i { font-size: 40px; color: #94a3b8; }
-
-.wx-steps { margin: 0 0 14px 0; padding-left: 18px; line-height: 1.7; font-size: 13px; }
-.wx-pair-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 12px; }
-
-.wx-two-col { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; margin-bottom: 14px; }
-@media (max-width: 900px) { .wx-two-col { grid-template-columns: 1fr; } }
-.wx-two-col > .wx-section-card { margin-bottom: 0; }
-
-.wx-field-stack { display: flex; flex-direction: column; gap: 10px; }
-.wx-hint { font-size: 12px; opacity: 0.78; line-height: 1.45; margin: 6px 0 0 0; }
-
-.wx-endpoint-list { display: flex; flex-direction: column; gap: 6px; margin-top: 10px; }
-.wx-endpoint-row {
-    display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 12px;
-    padding: 5px 9px; border-radius: 6px; background: rgba(148, 163, 184, 0.08);
-    border: 1px solid rgba(148, 163, 184, 0.16);
-}
-.wx-method {
-    font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 10.5px;
-    font-weight: 700; padding: 1px 6px; border-radius: 4px;
-    background: rgba(56, 189, 248, 0.16); color: #38bdf8;
-}
-
-.wx-toolbar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 12px; }
-.wx-log {
-    background: rgba(15, 23, 42, 0.78); color: #e2e8f0;
-    border: 1px solid rgba(148, 163, 184, 0.24); border-radius: 8px;
-    padding: 12px; max-height: 460px; overflow: auto;
-    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-    font-size: 12px; white-space: pre-wrap; word-break: break-word;
-}
-.wx-save-bar {
-    margin-top: 14px; padding-top: 12px;
-    border-top: 1px solid rgba(148, 163, 184, 0.20);
-    display: flex; align-items: center; gap: 10px;
+#wx-bridge .alert-success { background: rgba(22, 163, 95, .09); border-left-color: #15945a; }
+#wx-bridge .alert-warning { background: rgba(219, 140, 11, .10); border-left-color: #db8c0b; }
+#wx-bridge .alert-danger { background: rgba(214, 69, 69, .10); border-left-color: #d64545; }
+#wx-bridge .bridge-feedback { margin: 14px 18px 0; }
+#wx-bridge .bridge-feedback:empty { display: none; }
+#wx-bridge .btn { white-space: normal; min-height: 32px; }
+#wx-bridge :focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
+#wx-bridge .bootstrap-select, #wx-bridge .form-control { max-width: 100%; }
+#wx-bridge .bridge-token { font-family: monospace; }
+#wx-bridge .bridge-group { display: flex; gap: 6px; align-items: center; }
+#wx-bridge .bridge-group .form-control { flex: 1; min-width: 0; }
+#wx-bridge .bridge-group .btn { flex: none; }
+@container (max-width: 670px) {
+    #wx-bridge .bridge-grid, #wx-bridge .bridge-qr { grid-template-columns: minmax(0, 1fr); gap: 16px; }
+    #wx-bridge .bridge-side { border: 0; padding: 16px 0 0; border-top: 1px solid var(--line); }
+    #wx-bridge .tab-pane, #wx-bridge .bridge-head { padding: 14px; }
+    #wx-bridge .nav-tabs { padding-left: 4px; }
+    #wx-bridge .nav-tabs > li > a { padding: 10px 7px; font-size: 13px; }
+    #wx-bridge #frm_general_settings tr, #wx-bridge #frm_general_settings td { display: block; white-space: normal; }
+    #wx-bridge #frm_general_settings td + td { border: 0; }
+    #wx-bridge #frm_general_settings colgroup { display: none; }
+    #wx-bridge #frm_general_settings .form-control { width: 100%; }
 }
 </style>
 
 <script>
-$(document).ready(function () {
-    // ---------- helpers ----------
-    function esc(s) {
-        return $('<div>').text(s == null ? '' : String(s)).html();
-    }
-    // OPNsense Response::send() HTML-escapes browser JSON responses via htmlspecialchars(..., ENT_NOQUOTES).
-    function decodeHtmlEntities(str) {
-        if (str == null) return '';
-        var ta = document.createElement('textarea');
-        ta.innerHTML = String(str);
-        return ta.value;
-    }
-    function showMsg(text, level) {
-        $('#wx-action-msg')
-            .removeClass('alert-success alert-danger alert-info alert-warning')
-            .addClass('alert-' + (level || 'info'))
-            .text(decodeHtmlEntities(text))
-            .show();
-        clearTimeout(showMsg._t);
-        showMsg._t = setTimeout(function () { $('#wx-action-msg').fadeOut(); }, 6000);
-    }
-    function copyText(val, okMsg) {
-        if (!val) return;
-        if (navigator.clipboard && navigator.clipboard.writeText) {
-            navigator.clipboard.writeText(val).then(function () { showMsg(okMsg, 'info'); });
-            return;
-        }
-        var ta = document.createElement('textarea');
-        ta.value = val;
-        document.body.appendChild(ta);
-        ta.select();
-        document.execCommand('copy');
-        document.body.removeChild(ta);
-        showMsg(okMsg, 'info');
-    }
-    function badgeHtml(cls, dotCls, text) {
-        return '<span class="wx-badge ' + cls + '"><span class="wx-dot ' + dotCls + '"></span>' + esc(text) + '</span>';
-    }
-    function humanAge(secs) {
-        if (secs == null) return '—';
-        if (secs < 60) return Math.round(secs) + 's';
-        if (secs < 3600) return Math.round(secs / 60) + 'm';
-        if (secs < 86400) return Math.round(secs / 3600) + 'h';
-        return Math.round(secs / 86400) + 'd';
-    }
-    function renderQr(data) {
-        var b64 = data && data.qrcode_svg_b64;
-        if (!b64 && data && data.qrcode_svg) {
-            b64 = btoa(unescape(encodeURIComponent(decodeHtmlEntities(data.qrcode_svg))));
-        }
-        if (!b64) return '';
-        return '<img src="data:image/svg+xml;base64,' + esc(b64) + '" alt="WeChat login QR code" style="width:220px;height:220px;display:block;">';
+$(function () {
+    const api = '/api/wechatbridge/service/';
+    const $root = $('#wx-bridge');
+    const $tabs = $root.find('[role="tab"]');
+    const $token = $('#wx-token');
+    let settings = null;
+    let status = null;
+    let statusRequest = 0, checking = false;
+    let tokenRequest = 0;
+    let logRequest = 0, loadingLogs = false;
+    let online = false;
+
+    function decode(value) {
+        return htmlDecode(String(value ?? ''));
     }
 
-    // ---------- state ----------
-    var phase = 'idle'; // idle | generating | qr | verifying | connected
-    var loginId = null;
-    var qrUrl = null;
-    var qrExpiresAt = 0;
-    var qrGen = 0;
-    var qrPollInFlight = false;
-    var listenPort = '{{ listenPort }}' || '9511';
+    function feedback(text, level = 'info') {
+        const $msg = $('#wx-action-msg');
+        $msg.attr('class', 'bridge-feedback alert alert-' + level).text(text);
+        clearTimeout(feedback.timer);
+        if ($msg[0].getBoundingClientRect().bottom < 0) $msg[0].scrollIntoView({block: 'center'});
+        if (level === 'success' || level === 'info') {
+            feedback.timer = setTimeout(() => $msg.empty(), 6500);
+        }
+    }
 
-    function showQrStage(id) {
-        ['wx-qr-idle', 'wx-qr-generating', 'wx-qr-panel'].forEach(function (p) {
-            $('#' + p).toggle(p === id);
+    function post(button, action, payload, done) {
+        const $button = $(button);
+        if ($button.prop('disabled')) return;
+        $('#wx-action-msg').empty();
+        $button.prop('disabled', true).attr('aria-busy', 'true');
+        ajaxCall(api + action, payload, function (data, result) {
+            $button.prop('disabled', false).removeAttr('aria-busy');
+            if (result !== 'success' || !data || data.ok !== true) {
+                feedback(decode(data?.error) || 'Request failed. Check the service and try again.', 'danger');
+                return;
+            }
+            done(data);
         });
     }
-    function statusBadge(s) {
-        if (s.logged_in && s.poll_running) return badgeHtml('wx-badge-ok', 'ok', 'Linked & polling');
-        if (s.logged_in) return badgeHtml('wx-badge-warn', 'warn', 'Linked, poller idle');
-        if (phase === 'qr' || phase === 'verifying') return badgeHtml('wx-badge-warn', 'warn', 'Waiting for QR login');
-        if (phase === 'generating') return badgeHtml('wx-badge-warn', 'warn', 'Contacting iLink…');
-        return badgeHtml('wx-badge-err', 'err', 'Not linked');
-    }
-    function updateQrCountdown() {
-        if (!qrExpiresAt || (phase !== 'qr' && phase !== 'verifying')) {
-            $('#wx-qr-exp').text('').hide();
-            return;
-        }
-        var rem = Math.max(0, Math.ceil((qrExpiresAt - Date.now()) / 1000));
-        $('#wx-qr-exp').text(rem > 0 ? ('Expires in ' + rem + 's') : 'Refreshing QR…').show();
-    }
-    setInterval(updateQrCountdown, 1000);
 
-    // ---------- status ----------
+    function age(seconds) {
+        if (seconds == null) return '—';
+        const n = Math.max(0, Math.floor(seconds));
+        if (n < 60) return n + 's';
+        if (n < 3600) return Math.floor(n / 60) + 'm';
+        if (n < 86400) return Math.floor(n / 3600) + 'h ' + Math.floor(n % 3600 / 60) + 'm';
+        return Math.floor(n / 86400) + 'd ' + Math.floor(n % 86400 / 3600) + 'h';
+    }
+
+    function badge(text, tone) {
+        const $badge = $('#wx-status');
+        if ($badge.text() !== text) $badge.attr('data-tone', tone || '').text(text);
+    }
+
+    function showTab(name, field) {
+        $('#tab-' + name + '-link').tab('show').focus();
+        if (field) document.getElementById('general.' + field)?.focus();
+    }
+
+    $tabs.on('shown.bs.tab', function () {
+        $tabs.attr({'aria-selected': 'false', tabindex: '-1'});
+        $(this).attr({'aria-selected': 'true', tabindex: '0'});
+        $('#wx-action-msg').empty();
+        hideToken();
+        if (this.id === 'tab-logs-link') loadLogs();
+        if (this.id === 'tab-overview-link') loadStatus();
+    }).on('keydown', function (e) {
+        const index = $tabs.index(this);
+        const positions = {ArrowRight: (index + 1) % $tabs.length, ArrowLeft: (index + $tabs.length - 1) % $tabs.length,
+                           Home: 0, End: $tabs.length - 1};
+        if (positions[e.key] !== undefined) {
+            e.preventDefault();
+            $tabs.eq(positions[e.key]).tab('show').focus();
+        }
+    });
+    $root.on('click', '[data-setting]', function () {
+        showTab('settings', this.dataset.setting);
+    });
+    $('#btn-wx-view-logs').click(() => showTab('logs'));
+
     function loadStatus() {
-        ajaxGet('/api/wechatbridge/service/status', {}, function (data) {
-            if (!data || data.ok === false) {
-                var downBadge = badgeHtml('wx-badge-err', 'err', 'Daemon unreachable');
-                $('#wx-status-pill').html(downBadge);
-                $('#wx-status').html(downBadge);
-                $('#wx-poll-state').html(badgeHtml('wx-badge-muted', 'muted', 'Stopped'));
-                $('#wx-account').text('—').attr('title', '');
-                $('#wx-user').text('—').attr('title', '');
-                $('#wx-lastpoll').text('—');
-                $('#wx-uptime').text('—');
-                $('#wx-contacts').text('—');
-                $('#wx-pending').text('—');
-                $('#wx-session-age').text('—');
-                $('#wx-lasterror').hide();
-                $('#btn-wx-logout').prop('disabled', true);
-                $('#btn-wx-qr').prop('disabled', true);
-                return;
-            }
-            var loggedIn = !!data.logged_in;
-            var lastError = decodeHtmlEntities(data.last_error || '');
-            var accountId = decodeHtmlEntities(data.account_id || '') || '—';
-            var userId = decodeHtmlEntities(data.user_id || '') || '—';
-            var pill = statusBadge(data);
-
-            $('#wx-status-pill').html(pill);
-            $('#wx-status').html(pill);
-            $('#wx-version-pill').text('v' + (decodeHtmlEntities(data.version) || '0.1.0'));
-            $('#wx-port-chip').text(':' + listenPort);
-            $('#wx-api-url').text(window.location.hostname + ':' + listenPort);
-
-            $('#wx-account').text(accountId).attr('title', accountId === '—' ? '' : accountId);
-            $('#wx-user').text(userId).attr('title', userId === '—' ? '' : userId);
-
-            if (data.poll_running) {
-                $('#wx-poll-state').html(badgeHtml('wx-badge-ok', 'ok', 'Active'));
-            } else if (loggedIn) {
-                $('#wx-poll-state').html(badgeHtml('wx-badge-warn', 'warn', 'Idle'));
-            } else {
-                $('#wx-poll-state').html(badgeHtml('wx-badge-muted', 'muted', 'Inactive'));
-            }
-
-            $('#wx-lastpoll').text(data.last_poll_at ? (humanAge(Math.max(0, Date.now() / 1000 - data.last_poll_at)) + ' ago') : '—');
-            $('#wx-uptime').text(humanAge(data.uptime_s || 0));
-            $('#wx-contacts').text(data.contacts != null ? data.contacts : '—');
-
-            var pending = data.pending_total != null ? data.pending_total : 0;
-            $('#wx-pending').text(data.pending_total != null ? pending : '—')
-                .css('color', pending > 0 ? '#f59e0b' : '');
-            $('#wx-session-age').text(humanAge(data.session_age_s));
-
-            if (lastError) {
-                $('#wx-lasterror-text').text(lastError);
-                $('#btn-wx-relink').toggle(/session expired/i.test(lastError));
-                $('#wx-lasterror').show();
-            } else {
-                $('#wx-lasterror').hide();
-            }
-
-            $('#btn-wx-logout').prop('disabled', !loggedIn);
-            $('#btn-wx-qr').prop('disabled', !!loggedIn || phase === 'generating');
-            $('#wx-pair-section').toggle(!loggedIn);
-            $('#wx-send-section').toggle(loggedIn);
-
-            if (loggedIn && phase !== 'connected') {
-                phase = 'connected';
-                loginId = null;
-                qrUrl = null;
-                qrExpiresAt = 0;
-                qrGen++;
-                $('#wx-verify-panel').hide();
-                $('#btn-wx-copy-qr-url').hide();
-                showQrStage('wx-qr-idle');
-            } else if (!loggedIn && phase === 'connected') {
-                phase = 'idle';
-                showQrStage('wx-qr-idle');
-            }
+        checking = true;
+        const request = ++statusRequest;
+        ajaxGet(api + 'status', {}, function (data, result) {
+            if (request !== statusRequest) return;
+            checking = false;
+            status = result === 'success' && data?.ok === true ? data : {};
+            renderStatus();
         });
     }
 
-    // ---------- QR login ----------
-    function startQr() {
-        qrGen++;
-        var gen = qrGen;
-        phase = 'generating';
-        loginId = null;
-        qrUrl = null;
-        qrExpiresAt = 0;
-        $('#wx-verify-panel').hide();
-        $('#btn-wx-copy-qr-url').hide();
-        $('#btn-wx-qr').prop('disabled', true);
-        $('#wx-qr-state').text('');
-        showQrStage('wx-qr-generating');
-        updateQrCountdown();
-
-        ajaxCall('/api/wechatbridge/service/qr', {}, function (data) {
-            if (gen !== qrGen) return;
-            $('#btn-wx-qr').prop('disabled', false);
-            var imgHtml = renderQr(data);
-            if (!data || data.ok === false || !imgHtml) {
-                phase = 'idle';
-                showQrStage('wx-qr-idle');
-                showMsg(decodeHtmlEntities((data && data.error) || 'QR login failed to start.'), 'danger');
-                return;
-            }
-            loginId = decodeHtmlEntities(data.login_id);
-            qrUrl = decodeHtmlEntities(data.qrcode_url || '');
-            phase = 'qr';
-            qrExpiresAt = Date.now() + ((data.expires_in || 300) * 1000);
-            $('#wx-qr-box').html(imgHtml);
-            showQrStage('wx-qr-panel');
-            $('#btn-wx-copy-qr-url').toggle(!!qrUrl);
-            $('#wx-qr-state').text('Waiting for scan in WeChat…');
-            updateQrCountdown();
-            pollQr(gen);
-        });
-    }
-
-    function pollQr(gen) {
-        if (gen !== qrGen || !loginId || phase !== 'qr' || qrPollInFlight) return;
-        qrPollInFlight = true;
-        ajaxGet('/api/wechatbridge/service/qrstatus', { login_id: loginId }, function (data) {
-            qrPollInFlight = false;
-            if (gen !== qrGen || phase !== 'qr') return;
-
-            if (!data || data.ok === false) {
-                var err = decodeHtmlEntities((data && data.error) || '');
-                if (/unknown or expired login_id|canceled/i.test(err)) {
-                    loginId = null;
-                    qrUrl = null;
-                    qrExpiresAt = 0;
-                    phase = 'idle';
-                    showQrStage('wx-qr-idle');
-                    $('#btn-wx-copy-qr-url').hide();
-                    updateQrCountdown();
-                    showMsg(err || 'QR login ended — generate a new QR.', 'warning');
-                    return;
-                }
-                $('#wx-qr-state').text(err ? ('Poll hiccup (' + err + ') — retrying…') : 'Poll hiccup — retrying…');
-                setTimeout(function () { pollQr(gen); }, 3000);
-                return;
-            }
-
-            var rotatedHtml = renderQr(data);
-            if (rotatedHtml) {
-                loginId = decodeHtmlEntities(data.login_id || loginId);
-                if (data.qrcode_url) {
-                    qrUrl = decodeHtmlEntities(data.qrcode_url);
-                    $('#btn-wx-copy-qr-url').show();
-                }
-                $('#wx-qr-box').html(rotatedHtml);
-                showQrStage('wx-qr-panel');
-                qrExpiresAt = Date.now() + ((data.expires_in || 300) * 1000);
-                $('#wx-qr-state').text(decodeHtmlEntities(data.message) || 'QR refreshed — scan the new QR.');
-                updateQrCountdown();
-                setTimeout(function () { pollQr(gen); }, 2000);
-                return;
-            }
-
-            if (data.status === 'scanned') {
-                $('#wx-qr-state').text('Scanned — confirm login on your phone.');
-            } else if (data.status === 'need_verifycode') {
-                phase = 'verifying';
-                $('#wx-qr-state').text('Verification code required.');
-                $('#wx-verify-panel').show();
-                $('#wx-verify-code').focus();
-                return;
-            } else if (data.status === 'expired') {
-                loginId = null;
-                qrUrl = null;
-                qrExpiresAt = 0;
-                phase = 'idle';
-                showQrStage('wx-qr-idle');
-                $('#btn-wx-copy-qr-url').hide();
-                updateQrCountdown();
-                showMsg(decodeHtmlEntities(data.message) || 'QR expired — generate a new one.', 'warning');
-                return;
-            } else if (data.status === 'confirmed') {
-                phase = 'connected';
-                loginId = null;
-                qrUrl = null;
-                qrExpiresAt = 0;
-                qrGen++;
-                $('#wx-verify-panel').hide();
-                $('#btn-wx-copy-qr-url').hide();
-                updateQrCountdown();
-                showMsg('WeChat login confirmed — polling started.', 'success');
-                loadStatus();
-                return;
-            } else if (data.message) {
-                $('#wx-qr-state').text(decodeHtmlEntities(data.message));
-            }
-            setTimeout(function () { pollQr(gen); }, 2000);
-        });
-    }
-
-    function submitVerify() {
-        var code = ($('#wx-verify-code').val() || '').trim();
-        if (!code || !loginId) {
-            showMsg('Enter the verification code shown on the phone.', 'warning');
-            return;
+    function renderStatus() {
+        if (!status) return;
+        const data = status;
+        const disabled = settings?.enabled === '0';
+        // A failed ctl request cannot distinguish a stopped daemon from a connection error.
+        online = !!data.ok;
+        const issue = decode(data.last_error);
+        const expired = /session expired/i.test(issue);
+        const linked = !!data.logged_in && !expired;
+        const pollAge = data.last_poll_at ? Math.max(0, Date.now() / 1000 - data.last_poll_at) : null;
+        if (online) {
+            if (expired) badge('Session expired', 'error');
+            else if (!linked) badge(loginId ? 'Waiting for login' : 'Ready to link', 'warn');
+            else if (!data.poll_running) badge('Polling paused', 'warn');
+            else if (pollAge == null) badge('Awaiting first poll', 'warn');
+            else if (pollAge > 120) badge('No recent polls', pollAge > 1800 ? 'error' : 'warn');
+            else badge('Connected', 'ok');
         }
-        var gen = qrGen;
-        ajaxCall('/api/wechatbridge/service/qrverify', { login_id: loginId, code: code }, function (data) {
-            if (gen !== qrGen) return;
-            if (data && data.ok === false) {
-                showMsg(decodeHtmlEntities(data.error) || 'Verification failed.', 'danger');
-                return;
-            }
-            if (data && data.status === 'confirmed') {
-                phase = 'connected';
-                loginId = null;
-                qrUrl = null;
-                qrExpiresAt = 0;
-                qrGen++;
-                $('#wx-verify-panel').hide();
-                $('#wx-verify-code').val('');
-                updateQrCountdown();
-                showMsg('WeChat login confirmed — polling started.', 'success');
-                loadStatus();
-                return;
-            }
-            var rotatedHtml = renderQr(data);
-            if (rotatedHtml) {
-                $('#wx-qr-box').html(rotatedHtml);
-                showQrStage('wx-qr-panel');
-            }
-            phase = 'qr';
-            $('#wx-verify-panel').hide();
-            $('#wx-qr-state').text(decodeHtmlEntities((data && data.message) || 'Code accepted — continuing.'));
-            pollQr(gen);
-        });
+        $('#wx-account').text(decode(data.account_id) || '—');
+        $('#wx-user').text(decode(data.user_id) || '—');
+        $('#wx-lastpoll').text(pollAge == null ? '—' : age(pollAge) + ' ago');
+        $('#wx-poll-state').text(data.poll_running ? 'Active' : 'Idle');
+        $('#wx-contacts').text(data.contacts ?? '—');
+        $('#wx-pending').text(data.pending_total ?? '—');
+        $('#wx-session-age').text(age(data.session_age_s));
+        if (linked && (loginId || generating)) resetQr();
+        $('#btn-wx-logout').toggle(online && linked);
+        $('#wx-offline').toggle(!online);
+        $('#wx-service-details').toggle(online);
+        $('#wx-pair-section').toggle(online && !linked);
+        $('#wx-send-section').toggle(online && linked);
+        $('#btn-wx-start').toggle(!online && !disabled);
+        $('#btn-wx-stop, #btn-wx-restart').toggle(online);
+        $('#wx-version').text(data.version ? 'v' + decode(data.version) : '—');
+        $('#wx-port').text(data.listen_port || settings?.listen_port || '9511');
+        $('#wx-uptime').text(age(data.uptime_s));
+        const $issue = $('#wx-issue');
+        if ($issue.text() !== issue) $issue.text(issue);
+        $issue.toggle(!!issue);
+        if (!online) {
+            badge(disabled ? 'Disabled' : 'Unavailable', disabled ? '' : 'warn');
+            $('#wx-offline-title').text(disabled ? 'Enable WeChat Bridge'
+                : 'Cannot reach the service');
+            $('#wx-offline-help').text(disabled ? 'Open Settings, enable the bridge and choose Save & Apply. Return here to link your phone.'
+                : 'Check the service settings and logs. Refresh the status after starting the service.');
+        }
+        const webhook = !!settings?.webhook_url;
+        $('#wx-hook-state').text(webhook ? 'Configured' : 'No webhook configured');
+        $('#btn-wx-webhook-test').toggle(webhook && online);
+        $('#wx-hook-help').text(!webhook ? 'Add a webhook URL in Settings to receive bridge events.'
+            : online ? 'Send a sample event, then check your receiver.' : 'Start the service to send a test event.');
     }
 
-    // ---------- logs ----------
-    function loadLogs() {
-        var lines = $('#wx-log-lines').val() || 150;
-        ajaxGet('/api/wechatbridge/service/logs?lines=' + encodeURIComponent(lines), {}, function (data) {
-            if (data && data.ok) {
-                $('#wx-log-output').text(decodeHtmlEntities(data.lines) || '(no log output)');
-            }
-        });
-    }
-    setInterval(function () {
-        if ($('#wx-logs-auto').is(':checked') && $('#wx-tab-logs').hasClass('active')) {
-            loadLogs();
-        }
-    }, 5000);
-
-    // ---------- form binding ----------
-    mapDataToFormUI({ 'frm_general_settings': '/api/wechatbridge/general/get' }).done(function (data) {
-        if (data && data.frm_general_settings && data.frm_general_settings.general && data.frm_general_settings.general.listen_port) {
-            listenPort = String(data.frm_general_settings.general.listen_port);
-        }
-        formatTokenizersUI();
-        $('.selectpicker').selectpicker('refresh');
-    });
-
-    loadStatus();
-    loadLogs();
-    setInterval(loadStatus, 3000);
-
-    // ---------- actions ----------
     $('#btn-wx-refresh').click(loadStatus);
-    $('#btn-wx-start').click(function () {
-        ajaxCall('/api/wechatbridge/service/start', {}, function () {
-            showMsg('Daemon started.', 'success');
-            setTimeout(loadStatus, 600);
+    $root.find('[data-service]').click(function () {
+        const action = this.dataset.service;
+        if (action === 'stop' && !confirm('Stop WeChat Bridge? Messaging and API access will pause until you start it again.')) return;
+        post(this, action, {}, function () {
+            feedback('Service ' + action + ' requested. Checking status…');
+            setTimeout(loadStatus, 850);
         });
     });
-    $('#btn-wx-stop').click(function () {
-        ajaxCall('/api/wechatbridge/service/stop', {}, function () {
-            showMsg('Daemon stopped.', 'warning');
-            setTimeout(loadStatus, 400);
-        });
-    });
-    $('#btn-wx-restart').click(function () {
-        ajaxCall('/api/wechatbridge/service/restart', {}, function () {
-            showMsg('Daemon restarted.', 'success');
-            setTimeout(loadStatus, 1200);
-        });
-    });
-
-    $('#btn-wx-save').click(function () {
-        saveFormToEndpoint('/api/wechatbridge/general/set', 'frm_general_settings', function (data) {
-            if (!data || data.result !== 'saved') {
-                var errs = (data && data.validations) ? Object.values(data.validations).join('; ') : '';
-                showMsg(errs ? 'Save failed: ' + errs : ((data && data.error) || 'Save failed.'), 'danger');
-                return;
-            }
-            var newPort = $('#general\\.listen_port').val();
-            if (newPort) listenPort = String(newPort);
-            ajaxCall('/api/wechatbridge/service/reconfigure', {}, function () {
-                showMsg('Settings saved and daemon reconfigured.', 'success');
-                loadStatus();
-                loadLogs();
-            });
-        });
-    });
-
-    $('#btn-wx-qr').click(startQr);
-    $('#btn-wx-relink').click(function () {
-        $('a[href="#wx-tab-overview"]').tab('show');
-        startQr();
-    });
-    $('#btn-wx-copy-qr-url').click(function () {
-        copyText(qrUrl, 'QR link copied.');
-    });
-    $('#btn-wx-verify').click(submitVerify);
-    $('#wx-verify-code').on('keypress', function (e) {
-        if (e.which === 13) { e.preventDefault(); submitVerify(); }
-    });
-
     $('#btn-wx-logout').click(function () {
-        if (!confirm('Unlink this device from WeChat? You will need to pair again.')) return;
-        qrGen++;
-        ajaxCall('/api/wechatbridge/service/logout', {}, function () {
-            showMsg('Device unlinked.', 'warning');
+        if (!confirm('Unlink WeChat from this firewall? This clears the saved session. You will need to link again.')) return;
+        post(this, 'logout', {}, function () {
+            $('#wx-message-form')[0].reset();
+            $('#wx-queue-form')[0].reset();
+            $('#wx-send-mode').trigger('change');
+            feedback('Account unlinked.', 'success');
             loadStatus();
         });
     });
 
-    $('#btn-wx-token').click(function () {
-        var $tok = $('#wx-token');
-        if ($tok.attr('type') === 'text' && $tok.val()) {
-            $tok.attr('type', 'password');
-            $(this).text('Show');
+    // Each login has its own polling chain. A late response must never replace a newer QR.
+    let loginId = '', qrUrl = '', qrDeadline = 0, generation = 0, generating = false;
+    const $verify = $('#wx-verify-code');
+
+    function resetQr(message = '') {
+        generation++;
+        generating = false;
+        loginId = qrUrl = '';
+        qrDeadline = 0;
+        $('#btn-wx-verify').prop('disabled', false);
+        $('#wx-qr-img').hide().removeAttr('src');
+        $('#wx-qr-idle').show();
+        $('#wx-verify-panel, #btn-wx-copy-qr-url').hide();
+        $('#btn-wx-qr').prop('disabled', false).removeClass('btn-default').addClass('btn-primary').text('Generate QR code');
+        $('#wx-qr-exp').empty();
+        $('#wx-qr-state').text(message);
+        if (message && online) badge('Ready to link', 'warn');
+        $verify.val('');
+    }
+
+    function countdown() {
+        if (!qrDeadline) return;
+        const remaining = Math.ceil((qrDeadline - Date.now()) / 1000);
+        if (remaining <= 0) resetQr('Login expired. Generate a new QR code.');
+        else $('#wx-qr-exp').text('Login expires in ' + age(remaining));
+    }
+    setInterval(countdown, 1000);
+
+    function pollQr(gen) {
+        if (gen !== generation || !loginId) return;
+        ajaxGet(api + 'qrstatus', {login_id: loginId}, (data, result) => handleQr(gen, data, result));
+    }
+
+    function handleQr(gen, data, result, verifying = false) {
+        if (gen !== generation) return;
+        const firstPoll = generating;
+        generating = false;
+        $('#btn-wx-qr, #btn-wx-verify').prop('disabled', false);
+        if (result !== 'success' || !data?.ok) {
+            const error = decode(data?.error);
+            if (!loginId || /expired login_id|cancel+ed/i.test(error)) {
+                resetQr(error || 'Could not start login. Try again.');
+            } else if (verifying) {
+                $('#wx-qr-state').text(error || 'Verification failed. Check the code and retry.');
+                if ($('#wx-tab-overview').hasClass('active')) $verify.focus().select();
+            } else {
+                $('#wx-qr-state').text('Could not check login. Retrying…');
+                setTimeout(() => pollQr(gen), 3000);
+            }
             return;
         }
-        ajaxGet('/api/wechatbridge/service/token', {}, function (data) {
-            if (data && data.ok) {
-                $tok.val(decodeHtmlEntities(data.token || '')).attr('type', 'text');
-                $('#btn-wx-token').text('Hide');
-            } else {
-                showMsg(decodeHtmlEntities((data && data.error) || 'Token not found; start the daemon once.'), 'danger');
-            }
-        });
-    });
-
-    $('#btn-wx-copy-token').click(function () {
-        var val = $('#wx-token').val();
-        if (val) {
-            copyText(val, 'API token copied.');
+        $('#wx-verify-panel').hide();
+        $verify.val('');
+        if (data.status === 'confirmed') {
+            resetQr();
+            feedback('WeChat account linked.', 'success');
+            loadStatus();
             return;
         }
-        ajaxGet('/api/wechatbridge/service/token', {}, function (data) {
-            if (data && data.ok && data.token) {
-                var tok = decodeHtmlEntities(data.token);
-                $('#wx-token').val(tok);
-                copyText(tok, 'API token copied.');
-            } else {
-                showMsg(decodeHtmlEntities((data && data.error) || 'Token not found; start the daemon once.'), 'danger');
+        if (data.qrcode_svg_b64) {
+            loginId = decode(data.login_id || loginId);
+            qrUrl = decode(data.qrcode_url);
+            if (!loginId) return resetQr('Missing login details. Generate a new QR code.');
+            // A rotated image still belongs to the original login window.
+            if (!qrDeadline) qrDeadline = Date.now() + (data.expires_in || 300) * 1000;
+            $('#wx-qr-img').attr('src', 'data:image/svg+xml;base64,' + data.qrcode_svg_b64).show();
+            $('#wx-qr-idle').hide();
+            $('#btn-wx-copy-qr-url').toggle(!!qrUrl);
+            $('#btn-wx-qr').removeClass('btn-primary').addClass('btn-default').text('New QR code');
+            $('#wx-qr-state').text(decode(data.message) || 'Waiting for you to scan the code.');
+            badge('Waiting for login', 'warn');
+            countdown();
+        } else if (!loginId || data.status === 'expired') {
+            resetQr('Login ended. Generate a new QR code.');
+            return;
+        } else if (data.status === 'need_verifycode') {
+            $('#wx-qr-state').text('Enter the verification code shown on your phone.');
+            $('#wx-verify-panel').show();
+            if ($('#wx-tab-overview').hasClass('active')) $verify.focus();
+            return;
+        } else {
+            $('#wx-qr-state').text(data.status === 'scanned' ? 'Scanned. Confirm login on your phone.' : 'Waiting for you to scan the code.');
+        }
+        if (firstPoll) pollQr(gen);
+        else setTimeout(() => pollQr(gen), 2000);
+    }
+
+    $('#btn-wx-qr').click(function () {
+        $('#wx-action-msg').empty();
+        resetQr('Requesting a QR code from WeChat…');
+        generating = true;
+        const gen = generation;
+        $(this).prop('disabled', true);
+        ajaxCall(api + 'qr', {}, (data, result) => handleQr(gen, data, result));
+    });
+    $('#btn-wx-copy-qr-url').click(() => copyText(qrUrl, 'QR link'));
+    $('#wx-verify-panel').submit(function (e) {
+        e.preventDefault();
+        const code = $verify.val().trim();
+        if (!loginId || $('#btn-wx-verify').prop('disabled')) return;
+        if (!code) {
+            $('#wx-qr-state').text('Enter the code shown on your phone.');
+            $verify.focus();
+            return;
+        }
+        const gen = generation;
+        $('#btn-wx-verify').prop('disabled', true);
+        ajaxCall(api + 'qrverify', {login_id: loginId, code}, (data, result) => handleQr(gen, data, result, true));
+    });
+
+    // Keep saved values separate from edits that have not been applied yet.
+    function readSettings() {
+        const {enabled, listen_address, listen_port, webhook_url, notify_target} = getFormData('frm_general_settings').general;
+        settings = {enabled, listen_address, listen_port, webhook_url, notify_target};
+        const address = settings.listen_address || '';
+        const host = ['0.0.0.0', '::', ''].includes(address) ? window.location.hostname : address;
+        const displayHost = host.includes(':') && !host.startsWith('[') ? '[' + host + ']' : host;
+        $('#wx-api-url').text('http://' + (displayHost || 'router') + ':' + settings.listen_port + '/api/v1');
+        $('#wx-notify-target').text(settings.notify_target || 'filehelper');
+        renderStatus();
+    }
+
+    mapDataToFormUI({frm_general_settings: '/api/wechatbridge/general/get'}).done(function (data) {
+        if (!data?.frm_general_settings?.general) {
+            $('#wx-tab-settings-error').show();
+            return;
+        }
+        formatTokenizersUI();
+        $('#frm_general_settings .selectpicker').selectpicker('refresh');
+        readSettings();
+        $('#btn-wx-save').prop('disabled', false);
+        $('#frm_general_settings').on('input change', () => $('#wx-save-result').text('Unsaved changes'));
+    });
+
+    $('#btn-wx-save').click(function () {
+        const $save = $(this).prop('disabled', true);
+        const $form = $('#frm_general_settings');
+        const $result = $('#wx-save-result');
+        $result.text('Saving…');
+        $form.prop('inert', true);
+        function finish(text) {
+            $form.prop('inert', false);
+            $save.prop('disabled', false);
+            $result.text(text);
+        }
+        function failed(data) {
+            finish(decode(data?.error) || 'Could not save. Check the highlighted fields and try again.');
+            const first = Object.keys(data?.validations || {})[0];
+            const field = document.getElementById(first);
+            if (field) {
+                field.scrollIntoView({block: 'center'});
+                field.focus();
             }
-        });
+        }
+        saveFormToEndpoint('/api/wechatbridge/general/set', 'frm_general_settings', function (data) {
+            if (data?.result !== 'saved') return failed(data);
+            readSettings();
+            ajaxCall(api + 'reconfigure', {}, function (reply, result) {
+                if (result !== 'success' || reply?.ok !== true) {
+                    finish('Settings saved, but could not apply them. Check Logs and try again.');
+                } else {
+                    finish('Settings saved. Check service status on Overview.');
+                    if (settings.enabled === '1' && !online && $('#wx-tab-settings').hasClass('active')) {
+                        showTab('overview');
+                        feedback('Settings saved. The service may take a few seconds to start.', 'success');
+                        return;
+                    }
+                }
+                loadStatus();
+            });
+        }, true, failed);
     });
 
-    function sendQuickText() {
-        var to = ($('#wx-send-to').val() || '').trim();
-        var text = $('#wx-send-text').val();
-        if (!to || !text) { showMsg('Recipient and message are required.', 'warning'); return; }
-        ajaxCall('/api/wechatbridge/service/sendText', { to: to, text: text }, function (data) {
-            if (data && data.ok === false) { showMsg(decodeHtmlEntities(data.error) || 'Send failed.', 'danger'); return; }
-            showMsg('Message sent (' + (data && data.message_id ? data.message_id : 'ok') + ').', 'success');
-            $('#wx-send-text').val('');
-        });
+    async function copyText(value, label) {
+        if (!value) return;
+        try {
+            await navigator.clipboard.writeText(value);
+            feedback(label + ' copied.', 'success');
+        } catch (_) {
+            feedback(label === 'API token' ? 'Clipboard unavailable. Choose Show, then select and copy the token.'
+                : 'Clipboard unavailable. Select the text and copy it manually.', 'warning');
+        }
     }
-    $('#btn-wx-send').click(sendQuickText);
-    $('#wx-send-text').on('keypress', function (e) {
-        if (e.which === 13) { e.preventDefault(); sendQuickText(); }
-    });
 
-    $('#btn-wx-pull').click(function () {
-        var to = ($('#wx-pull-to').val() || '').trim();
-        if (!to) { showMsg('Recipient is required.', 'warning'); return; }
-        ajaxCall('/api/wechatbridge/service/pull', { to: to }, function (data) {
-            if (data && data.ok === false) { showMsg(decodeHtmlEntities(data.error) || 'Pull failed.', 'danger'); return; }
-            showMsg('Buffered messages flushed' + (data && data.flushed != null ? ' (' + data.flushed + ')' : '') + '.', 'success');
-        });
-    });
-
-    function sendNotifyText() {
-        var text = $('#wx-notify-text').val();
-        if (!text) { showMsg('Notification text is required.', 'warning'); return; }
-        ajaxCall('/api/wechatbridge/service/notify', { text: text }, function (data) {
-            if (data && data.ok === false) { showMsg(decodeHtmlEntities(data.error) || 'Notify failed.', 'danger'); return; }
-            var target = decodeHtmlEntities(data && data.target ? data.target : '');
-            showMsg('Notification sent' + (target ? ' to ' + target : '') + '.', 'success');
-            $('#wx-notify-text').val('');
-        });
+    function hideToken() {
+        tokenRequest++;
+        $token.val('').attr('type', 'password');
+        $('#btn-wx-token').text('Show');
     }
-    $('#btn-wx-notify').click(sendNotifyText);
-    $('#wx-notify-text').on('keypress', function (e) {
-        if (e.which === 13) { e.preventDefault(); sendNotifyText(); }
+    $('#btn-wx-token, #btn-wx-copy-token').click(function () {
+        const reveal = this.id === 'btn-wx-token';
+        if ($token.val()) return reveal ? hideToken() : copyText($token.val(), 'API token');
+        const request = ++tokenRequest;
+        ajaxGet(api + 'token', {}, function (data, result) {
+            if (request !== tokenRequest) return;
+            if (result !== 'success' || !data?.ok || !data.token) {
+                feedback('Token unavailable. Start the bridge once, then try again.', 'warning');
+                return;
+            }
+            const token = decode(data.token);
+            if (!reveal) return copyText(token, 'API token');
+            $token.attr('type', 'text').val(token);
+            $('#btn-wx-token').text('Hide');
+        });
     });
-
+    $(document).on('visibilitychange', function () {
+        if (document.hidden) hideToken();
+        else loadStatus();
+    });
     $('#btn-wx-webhook-test').click(function () {
-        ajaxCall('/api/wechatbridge/service/webhookTest', {}, function (data) {
-            var ok = data && data.ok !== false;
-            showMsg(ok ? 'Test event dispatched to the webhook URL.' : (decodeHtmlEntities(data && data.error) || 'Dispatch failed.'), ok ? 'success' : 'danger');
+        post(this, 'webhookTest', {}, function (data) {
+            if (data.webhook_configured === false) feedback('No webhook configured. Check Settings.', 'warning');
+            else feedback('Test event queued. Check your webhook receiver for delivery.', 'success');
         });
     });
 
-    $('a[href="#wx-tab-logs"]').on('shown.bs.tab', loadLogs);
+    $('#wx-send-mode').change(function () {
+        $('#wx-action-msg').empty();
+        const notify = this.value === 'notify';
+        $('#wx-recipient').toggle(!notify);
+        $('#wx-send-to').prop('required', !notify);
+        $('#wx-notify-hint').toggle(notify);
+        $('#btn-wx-send').text(notify ? 'Send notification' : 'Send message');
+    });
+
+    function validRecipient(input) {
+        if (/^[A-Za-z0-9_@.:\-]{1,128}$/.test(input.val().trim())) return true;
+        feedback('Use a user ID or remark up to 128 characters. Use letters, digits or _ @ . : - without spaces.', 'warning');
+        input.focus();
+        return false;
+    }
+
+    $('#wx-message-form').submit(function (e) {
+        e.preventDefault();
+        const notify = $('#wx-send-mode').val() === 'notify';
+        const $to = $('#wx-send-to');
+        const $text = $('#wx-send-text');
+        const text = $text.val();
+        if (!notify && !validRecipient($to)) return;
+        if (!text.trim()) return feedback('Enter a message.', 'warning');
+        if (notify && !settings) return feedback('Could not load the notification recipient. Reload settings first.', 'warning');
+        const to = notify ? $('#wx-notify-target').text() : $to.val().trim();
+        post('#btn-wx-send', notify ? 'notify' : 'sendText', notify ? {text} : {to, text}, function (data) {
+            if ($text.val() === text) $text.val('');
+            if (data.buffered || data.delivery_stage === 'buffered') {
+                feedback('Queued for ' + to + '. Delivery is pending.', 'warning');
+            } else if (data.delivery_stage === 'accepted_unconfirmed') {
+                feedback('WeChat accepted the message for ' + to + '. Delivery is unconfirmed.', 'warning');
+            } else {
+                feedback('Message sent to ' + to + '.', 'success');
+            }
+            loadStatus();
+        });
+    });
+    $('#wx-queue-form').submit(function (e) {
+        e.preventDefault();
+        const $to = $('#wx-pull-to');
+        if (!validRecipient($to)) return;
+        post('#btn-wx-pull', 'pull', {to: $to.val().trim()}, function (data) {
+            const count = data.flushed?.length ?? 0;
+            const reason = data.stopped_reason;
+            const messages = {
+                quota_10: 'Wait for the contact to reply before retrying.',
+                uncertain: 'Delivery is unconfirmed. Check before retrying.',
+                failed: 'Delivery failed. Check the service logs.',
+                api_limit: 'WeChat limited delivery. Try again later.',
+                budget: 'More messages may still be queued.'
+            };
+            const pause = messages[reason];
+            feedback('Messages released from the queue: ' + count + '.' + (pause ? ' ' + pause : ''), pause ? 'warning' : 'success');
+            loadStatus();
+        });
+    });
+
+    function loadLogs() {
+        loadingLogs = true;
+        const request = ++logRequest;
+        const $output = $('#wx-log-output');
+        const lines = $('#wx-log-lines').val();
+        ajaxGet(api + 'logs?lines=' + encodeURIComponent(lines), {}, function (data, result) {
+            if (request !== logRequest) return;
+            loadingLogs = false;
+            const ok = result === 'success' && data?.ok;
+            const text = ok ? decode(data.lines) : '';
+            $output.text(ok ? text || 'No log entries yet.' : 'Could not load logs. Try Refresh.');
+            $('#btn-wx-logs-copy').prop('disabled', !text);
+        });
+    }
     $('#btn-wx-logs-refresh').click(loadLogs);
     $('#wx-log-lines').change(loadLogs);
-    $('#btn-wx-logs-copy').click(function () {
-        copyText($('#wx-log-output').text(), 'Logs copied.');
-    });
+    $('#btn-wx-logs-copy').click(() => copyText($('#wx-log-output').text(), 'Logs'));
+    setInterval(function () {
+        if (!document.hidden && !loadingLogs && $('#wx-tab-logs').hasClass('active') && $('#wx-logs-auto').is(':checked')) loadLogs();
+    }, 5000);
+    loadStatus();
+    setInterval(function () { if (!document.hidden && !checking) loadStatus(); }, 3000);
 });
 </script>
 
-<div class="content-box">
-  <div class="content-box-main">
-    <div class="wx-header">
-      <div class="wx-title-wrap">
-        <h3 class="wx-title"><i class="fa fa-comments"></i> {{ lang._('WeChat Bridge') }}</h3>
-        <span id="wx-status-pill"><span class="wx-badge wx-badge-muted"><span class="wx-dot muted"></span>{{ lang._('Checking…') }}</span></span>
-        <span id="wx-version-pill" class="wx-badge wx-badge-info">v—</span>
-        <span id="wx-port-chip" class="wx-chip">:{{ listenPort|default('9511') }}</span>
-      </div>
-      <div class="wx-actions">
-        <button id="btn-wx-start" class="btn btn-success btn-sm"><i class="fa fa-play"></i> {{ lang._('Start') }}</button>
-        <button id="btn-wx-restart" class="btn btn-warning btn-sm"><i class="fa fa-refresh"></i> {{ lang._('Restart') }}</button>
-        <button id="btn-wx-stop" class="btn btn-danger btn-sm"><i class="fa fa-stop"></i> {{ lang._('Stop') }}</button>
-        <button id="btn-wx-logout" class="btn btn-danger btn-sm" disabled><i class="fa fa-unlink"></i> {{ lang._('Unlink') }}</button>
-        <button id="btn-wx-refresh" class="btn btn-default btn-sm"><i class="fa fa-sync"></i> {{ lang._('Refresh') }}</button>
-      </div>
+<div class="content-box" id="wx-bridge">
+    <div class="bridge-row bridge-head">
+        <div class="bridge-row">
+            <i class="fab fa-weixin bridge-brand" aria-hidden="true"></i>
+            <h3>{{ lang._('WeChat Bridge') }}</h3>
+            <span id="wx-status" class="bridge-status" role="status">{{ lang._('Checking…') }}</span>
+        </div>
+        <div class="bridge-row">
+            <button id="btn-wx-start" class="btn btn-primary btn-sm" data-service="start" style="display:none"><i class="fa fa-play" aria-hidden="true"></i> {{ lang._('Start') }}</button>
+            <button id="btn-wx-restart" class="btn btn-default btn-sm" data-service="restart" style="display:none"><i class="fa fa-undo" aria-hidden="true"></i> {{ lang._('Restart') }}</button>
+            <button id="btn-wx-stop" class="btn btn-default btn-sm" data-service="stop" style="display:none"><i class="fa fa-stop" aria-hidden="true"></i> {{ lang._('Stop') }}</button>
+            <button id="btn-wx-refresh" class="btn btn-default btn-sm"><i class="fa fa-sync" aria-hidden="true"></i> {{ lang._('Refresh') }}</button>
+        </div>
     </div>
-
-    <div id="wx-action-msg" class="alert alert-info" style="display:none;"></div>
-
-    <div id="wx-lasterror" class="wx-alert-banner" style="display:none;" role="alert">
-      <div class="wx-alert-body">
-        <i class="fa fa-exclamation-triangle"></i>
-        <span id="wx-lasterror-text"></span>
-      </div>
-      <button id="btn-wx-relink" class="btn btn-danger btn-xs" style="display:none;"><i class="fa fa-qrcode"></i> {{ lang._('Re-link via QR') }}</button>
-    </div>
-
-    <div class="wx-cards" id="wx-cards">
-      <div class="wx-card">
-        <div class="wx-card-label"><i class="fa fa-wechat"></i> {{ lang._('Bridge & Account') }}</div>
-        <div class="wx-card-value" id="wx-status">—</div>
-        <div class="wx-card-sub">{{ lang._('Acct:') }} <span id="wx-account" class="wx-mono">—</span> · {{ lang._('UID:') }} <span id="wx-user" class="wx-mono">—</span></div>
-      </div>
-      <div class="wx-card">
-        <div class="wx-card-label"><i class="fa fa-heartbeat"></i> {{ lang._('Polling & Uptime') }}</div>
-        <div class="wx-card-value" id="wx-poll-state">—</div>
-        <div class="wx-card-sub">{{ lang._('Last poll:') }} <span id="wx-lastpoll">—</span> · {{ lang._('Uptime:') }} <span id="wx-uptime">—</span></div>
-      </div>
-      <div class="wx-card">
-        <div class="wx-card-label"><i class="fa fa-address-book"></i> {{ lang._('Contacts & Queue') }}</div>
-        <div class="wx-card-value" id="wx-contacts">—</div>
-        <div class="wx-card-sub"><span id="wx-pending">—</span> {{ lang._('buffered outbound') }}</div>
-      </div>
-      <div class="wx-card">
-        <div class="wx-card-label"><i class="fa fa-plug"></i> {{ lang._('API Endpoint') }}</div>
-        <div class="wx-card-value wx-mono" id="wx-api-url" style="font-size:15px; line-height:1.6;">:{{ listenPort|default('9511') }}</div>
-        <div class="wx-card-sub">REST · SSE · MCP · {{ lang._('Session') }} <span id="wx-session-age">—</span></div>
-      </div>
-    </div>
-
-    <ul class="nav nav-tabs" role="tablist">
-      <li class="active"><a id="tab-overview-link" href="#wx-tab-overview" role="tab" data-toggle="tab"><i class="fa fa-dashboard"></i> {{ lang._('Overview') }}</a></li>
-      <li><a id="tab-settings-link" href="#wx-tab-settings" role="tab" data-toggle="tab"><i class="fa fa-cog"></i> {{ lang._('Settings') }}</a></li>
-      <li><a id="tab-logs-link" href="#wx-tab-logs" role="tab" data-toggle="tab"><i class="fa fa-file-text-o"></i> {{ lang._('Logs') }}</a></li>
+    <ul class="nav nav-tabs" role="tablist" aria-label="{{ lang._('WeChat Bridge') }}">
+        <li role="presentation" class="active"><a id="tab-overview-link" href="#wx-tab-overview" data-toggle="tab" role="tab" aria-controls="wx-tab-overview" aria-selected="true">{{ lang._('Overview') }}</a></li>
+        <li role="presentation"><a id="tab-settings-link" href="#wx-tab-settings" data-toggle="tab" role="tab" aria-controls="wx-tab-settings" aria-selected="false" tabindex="-1">{{ lang._('Settings') }}</a></li>
+        <li role="presentation"><a id="tab-api-link" href="#wx-api" data-toggle="tab" role="tab" aria-controls="wx-api" aria-selected="false" tabindex="-1">{{ lang._('API & webhooks') }}</a></li>
+        <li role="presentation"><a id="tab-logs-link" href="#wx-tab-logs" data-toggle="tab" role="tab" aria-controls="wx-tab-logs" aria-selected="false" tabindex="-1">{{ lang._('Logs') }}</a></li>
     </ul>
-
-    <div class="tab-content" style="padding-top:16px;">
-      <!-- ============ Overview ============ -->
-      <div id="wx-tab-overview" class="tab-pane fade in active">
-        <div id="wx-pair-section" class="wx-connect-card">
-          <div class="wx-section-hdr">
-            <h4><i class="fa fa-qrcode"></i> {{ lang._('Link WeChat Account (iLink QR)') }}</h4>
-            <span id="wx-qr-exp" class="wx-badge wx-badge-info" style="display:none;"></span>
-          </div>
-          <div class="wx-pair-grid">
-            <div class="wx-qr-stage">
-              <div class="wx-qr-frame">
-                <div id="wx-qr-idle" class="wx-qr-placeholder">
-                  <i class="fa fa-qrcode"></i>
-                  <span>{{ lang._('Click "Generate QR Code" to start pairing.') }}</span>
+    <div id="wx-action-msg" class="bridge-feedback" role="status" aria-live="polite"></div>
+    <div class="tab-content">
+        <div id="wx-tab-overview" class="tab-pane active" role="tabpanel" aria-labelledby="tab-overview-link">
+            <div id="wx-issue" class="alert alert-warning" role="alert" style="display:none"></div>
+            <div id="wx-offline" style="display:none">
+                <h4 id="wx-offline-title"></h4>
+                <p id="wx-offline-help"></p>
+                <div class="bridge-row">
+                    <button id="btn-wx-configure" class="btn btn-primary" data-setting="enabled">{{ lang._('Open settings') }}</button>
+                    <button id="btn-wx-view-logs" class="btn btn-default">{{ lang._('View logs') }}</button>
                 </div>
-                <div id="wx-qr-generating" class="wx-qr-placeholder" style="display:none;">
-                  <i class="fa fa-spinner fa-spin"></i>
-                  <span>{{ lang._('Contacting Tencent iLink…') }}</span>
-                </div>
-                <div id="wx-qr-panel" style="display:none;">
-                  <div id="wx-qr-box"></div>
-                </div>
-              </div>
-              <div id="wx-qr-state" class="wx-hint" style="text-align:center; min-height:18px;"></div>
             </div>
-
-            <div>
-              <ol class="wx-steps">
-                <li>{{ lang._('Open WeChat on your phone and tap the top-right + → Scan.') }}</li>
-                <li>{{ lang._('Scan the QR code on the left (codes auto-refresh if needed).') }}</li>
-                <li>{{ lang._('Confirm login on your phone; enter the PIN below if prompted.') }}</li>
-              </ol>
-              <div class="wx-pair-actions">
-                <button id="btn-wx-qr" class="btn btn-primary"><i class="fa fa-qrcode"></i> {{ lang._('Generate QR Code') }}</button>
-                <button id="btn-wx-copy-qr-url" class="btn btn-default btn-sm" style="display:none;"><i class="fa fa-link"></i> {{ lang._('Copy QR URL') }}</button>
-              </div>
-              <div id="wx-verify-panel" style="display:none; max-width:360px; margin-top:12px;">
-                <label class="wx-hint" for="wx-verify-code" style="display:block; margin-bottom:6px; font-weight:600; opacity:0.9;">
-                  {{ lang._('Verification Code') }}
-                </label>
-                <div class="input-group">
-                  <input id="wx-verify-code" type="text" class="form-control" placeholder="123456" autocomplete="one-time-code" />
-                  <span class="input-group-btn">
-                    <button id="btn-wx-verify" class="btn btn-primary">{{ lang._('Verify') }}</button>
-                  </span>
+            <div id="wx-pair-section" style="display:none">
+                <div class="bridge-qr">
+                    <div>
+                        <div class="bridge-frame">
+                            <div id="wx-qr-idle"><i class="fa fa-qrcode" aria-hidden="true"></i>{{ lang._('No active QR code') }}</div>
+                            <img id="wx-qr-img" alt="{{ lang._('WeChat linking QR code') }}" style="display:none">
+                        </div>
+                        <div id="wx-qr-exp" class="bridge-hint text-center"></div>
+                    </div>
+                    <div>
+                        <h4>{{ lang._('Link WeChat') }}</h4>
+                        <ol class="bridge-steps">
+                            <li>{{ lang._('Generate a QR code here.') }}</li>
+                            <li>{{ lang._('In WeChat, tap + and choose Scan. Point your camera at the code.') }}</li>
+                            <li>{{ lang._('Confirm on your phone. Enter a verification code here if prompted.') }}</li>
+                        </ol>
+                        <div class="bridge-row">
+                            <button id="btn-wx-qr" class="btn btn-primary">{{ lang._('Generate QR code') }}</button>
+                            <button id="btn-wx-copy-qr-url" class="btn btn-default" style="display:none">{{ lang._('Copy QR link') }}</button>
+                        </div>
+                        <p id="wx-qr-state" class="bridge-hint" role="status"></p>
+                        <form id="wx-verify-panel" class="bridge-rule" style="display:none">
+                            <label for="wx-verify-code">{{ lang._('Verification code') }}</label>
+                            <div class="bridge-group">
+                                <input id="wx-verify-code" type="text" class="form-control" autocomplete="one-time-code" required>
+                                <button id="btn-wx-verify" class="btn btn-primary" type="submit">{{ lang._('Verify') }}</button>
+                            </div>
+                        </form>
+                    </div>
                 </div>
-              </div>
             </div>
-          </div>
+            <div id="wx-send-section" style="display:none">
+                <div class="bridge-grid">
+                    <div>
+                        <h4>{{ lang._('Send a message') }}</h4>
+                        <form id="wx-message-form">
+                            <fieldset id="wx-compose" class="bridge-fields">
+                                <div>
+                                    <label for="wx-send-mode">{{ lang._('Message type') }}</label>
+                                    <select id="wx-send-mode" class="form-control">
+                                        <option value="text">{{ lang._('Text message') }}</option>
+                                        <option value="notify">{{ lang._('Notification') }}</option>
+                                    </select>
+                                </div>
+                                <div id="wx-recipient">
+                                    <label for="wx-send-to">{{ lang._('Recipient') }}</label>
+                                    <input id="wx-send-to" type="text" class="form-control" aria-describedby="wx-to-help" required>
+                                    <p id="wx-to-help" class="bridge-hint">{{ lang._('Enter a WeChat user ID or a remark without spaces.') }}</p>
+                                </div>
+                                <p id="wx-notify-hint" style="display:none">{{ lang._('Notification recipient') }} <strong id="wx-notify-target"></strong></p>
+                                <div id="wx-text-fields">
+                                    <label for="wx-send-text">{{ lang._('Message') }}</label>
+                                    <textarea id="wx-send-text" rows="3" class="form-control" required></textarea>
+                                </div>
+                                <div><button id="btn-wx-send" class="btn btn-primary" type="submit">{{ lang._('Send message') }}</button></div>
+                            </fieldset>
+                        </form>
+                    </div>
+                    <div class="bridge-side">
+                        <h4>{{ lang._('Linked account') }}</h4>
+                        <dl class="bridge-list">
+                            <dt>{{ lang._('Account') }}</dt><dd id="wx-account">—</dd>
+                            <dt>{{ lang._('User ID') }}</dt><dd id="wx-user">—</dd>
+                            <dt>{{ lang._('Polling') }}</dt><dd id="wx-poll-state">—</dd>
+                            <dt>{{ lang._('Session age') }}</dt><dd id="wx-session-age">—</dd>
+                        </dl>
+                        <button id="btn-wx-logout" class="btn btn-default btn-sm"><i class="fa fa-unlink" aria-hidden="true"></i> {{ lang._('Unlink account') }}</button>
+                        <form id="wx-queue-form" class="bridge-rule">
+                            <h4>{{ lang._('Queued messages') }} (<span id="wx-pending">—</span>)</h4>
+                            <p class="bridge-hint">{{ lang._('WeChat can hold messages until a contact replies. Auto Flush retries them on reply, or you can retry now for one contact.') }}</p>
+                            <label for="wx-pull-to">{{ lang._('User ID or remark') }}</label>
+                            <div class="bridge-group">
+                                <input id="wx-pull-to" type="text" class="form-control" required>
+                                <button id="btn-wx-pull" type="submit" class="btn btn-default">{{ lang._('Retry delivery') }}</button>
+                            </div>
+                        </form>
+                    </div>
+                </div>
+            </div>
+            <dl id="wx-service-details" class="bridge-meta" style="display:none">
+                <div><dt>{{ lang._('Contacts') }}</dt><dd id="wx-contacts">—</dd></div>
+                <div><dt>{{ lang._('Last poll') }}</dt><dd id="wx-lastpoll">—</dd></div>
+                <div><dt>{{ lang._('Uptime') }}</dt><dd id="wx-uptime">—</dd></div>
+                <div><dt>{{ lang._('API port') }}</dt><dd id="wx-port">—</dd></div>
+                <div><dt>{{ lang._('Version') }}</dt><dd id="wx-version">—</dd></div>
+            </dl>
         </div>
 
-        <div id="wx-send-section" style="display:none;">
-          <div class="wx-two-col">
-            <div class="wx-section-card">
-              <div class="wx-section-hdr">
-                <h4><i class="fa fa-paper-plane"></i> {{ lang._('Send Message & Alert') }}</h4>
-              </div>
-              <div class="wx-field-stack">
-                <div class="input-group">
-                  <span class="input-group-addon">{{ lang._('To') }}</span>
-                  <input id="wx-send-to" type="text" class="form-control" placeholder="{{ lang._('User ID or remark (no spaces)') }}" />
+        <div id="wx-tab-settings" class="tab-pane" role="tabpanel" aria-labelledby="tab-settings-link">
+            <div id="wx-tab-settings-error" class="alert alert-danger" role="alert" style="display:none">{{ lang._('Could not load settings. Reload the page to try again.') }}</div>
+            {{ partial("layout_partials/base_form",['fields':generalForm,'id':'frm_general_settings']) }}
+            <div class="bridge-row bridge-rule">
+                <button id="btn-wx-save" class="btn btn-primary" disabled><i class="fa fa-save" aria-hidden="true"></i> {{ lang._('Save & Apply') }}</button>
+                <span id="wx-save-result" role="status">{{ lang._('Applying changes restarts the bridge if enabled.') }}</span>
+            </div>
+        </div>
+
+        <div id="wx-api" class="tab-pane" role="tabpanel" aria-labelledby="tab-api-link">
+            <div class="bridge-grid">
+                <div>
+                    <h4>{{ lang._('API access') }}</h4>
+                    <p>{{ lang._('Base URL') }} <strong id="wx-api-url" class="bridge-token">—</strong></p>
+                    <label for="wx-token">{{ lang._('API token') }}</label>
+                    <div class="bridge-group">
+                        <input id="wx-token" type="password" class="form-control bridge-token" readonly autocomplete="off" placeholder="••••••••">
+                        <button id="btn-wx-token" class="btn btn-default">{{ lang._('Show') }}</button>
+                        <button id="btn-wx-copy-token" class="btn btn-default">{{ lang._('Copy token') }}</button>
+                    </div>
+                    <p class="bridge-hint">{{ lang._('Use this bearer token for REST and event streams. Keep it private.') }}</p>
+                    <dl class="bridge-list bridge-rule bridge-token">
+                        <dt>GET</dt><dd>/api/v1/status</dd>
+                        <dt>POST</dt><dd>/api/v1/send</dd>
+                        <dt>GET</dt><dd>/api/v1/events</dd>
+                    </dl>
                 </div>
-                <div class="input-group">
-                  <span class="input-group-addon">{{ lang._('Text') }}</span>
-                  <input id="wx-send-text" type="text" class="form-control" placeholder="{{ lang._('Test message from your router') }}" />
-                  <span class="input-group-btn">
-                    <button id="btn-wx-send" class="btn btn-primary"><i class="fa fa-paper-plane"></i> {{ lang._('Send') }}</button>
-                  </span>
+                <div class="bridge-side">
+                    <h4>{{ lang._('Webhook') }}</h4>
+                    <strong id="wx-hook-state"></strong>
+                    <p id="wx-hook-help"></p>
+                    <div class="bridge-row">
+                        <button id="btn-wx-webhook-test" class="btn btn-default" style="display:none">{{ lang._('Test webhook') }}</button>
+                        <button class="btn btn-default" data-setting="webhook_url">{{ lang._('Webhook settings') }}</button>
+                    </div>
                 </div>
-                <div class="input-group">
-                  <span class="input-group-addon">{{ lang._('Notify') }}</span>
-                  <input id="wx-notify-text" type="text" class="form-control" placeholder="{{ lang._('Alert to Notify Target (default filehelper)') }}" />
-                  <span class="input-group-btn">
-                    <button id="btn-wx-notify" class="btn btn-default">{{ lang._('Notify') }}</button>
-                  </span>
-                </div>
-              </div>
-              <p class="wx-hint">
-                {{ lang._('Cron / CLI: System → Settings → Cron → /usr/local/sbin/configctl with parameters wechatbridge notify "health ping".') }}
-              </p>
             </div>
-
-            <div class="wx-section-card">
-              <div class="wx-section-hdr">
-                <h4><i class="fa fa-inbox"></i> {{ lang._('Buffered Outbound Queue') }}</h4>
-              </div>
-              <div class="input-group">
-                <span class="input-group-addon">{{ lang._('Flush for') }}</span>
-                <input id="wx-pull-to" type="text" class="form-control" placeholder="{{ lang._('User ID or remark (no spaces)') }}" />
-                <span class="input-group-btn">
-                  <button id="btn-wx-pull" class="btn btn-default" title="{{ lang._('Deliver messages buffered by the 10-message limit') }}">{{ lang._('Pull') }}</button>
-                </span>
-              </div>
-              <p class="wx-hint" style="margin-top:10px;">
-                {{ lang._('iLink caps unsolicited outbound messages per contact until the recipient replies. Buffered messages flush automatically on reply when Auto Flush is enabled, or manually here.') }}
-              </p>
-              <p class="wx-hint">
-                {{ lang._('Recipients passed through configd must be 1–128 chars of [A-Za-z0-9_@.:-] (no spaces). Message text is base64-encoded end to end.') }}
-              </p>
-            </div>
-          </div>
         </div>
 
-        <div class="wx-section-card">
-          <div class="wx-section-hdr">
-            <h4><i class="fa fa-key"></i> {{ lang._('API Token & Webhook') }}</h4>
-            <button id="btn-wx-webhook-test" class="btn btn-default btn-xs"><i class="fa fa-bolt"></i> {{ lang._('Test Webhook') }}</button>
-          </div>
-          <div class="wx-two-col" style="margin-bottom:0;">
-            <div>
-              <p class="wx-hint" style="margin-top:0; margin-bottom:8px;">
-                {{ lang._('Bearer token for REST, SSE, and iLink facade endpoints on the router.') }}
-              </p>
-              <div class="input-group">
-                <input id="wx-token" type="password" class="form-control wx-mono" readonly placeholder="••••••••" />
-                <span class="input-group-btn">
-                  <button id="btn-wx-token" class="btn btn-default">{{ lang._('Show') }}</button>
-                  <button id="btn-wx-copy-token" class="btn btn-default" title="{{ lang._('Copy') }}"><i class="fa fa-copy"></i></button>
-                </span>
-              </div>
+        <div id="wx-tab-logs" class="tab-pane" role="tabpanel" aria-labelledby="tab-logs-link">
+            <div class="bridge-row">
+                <label for="wx-log-lines">{{ lang._('Recent lines') }}</label>
+                <select id="wx-log-lines" class="form-control" style="width:auto">
+                    <option>100</option><option>250</option><option>500</option>
+                </select>
+                <button id="btn-wx-logs-refresh" class="btn btn-default">{{ lang._('Refresh') }}</button>
+                <button id="btn-wx-logs-copy" class="btn btn-default" disabled>{{ lang._('Copy logs') }}</button>
+                <label><input id="wx-logs-auto" type="checkbox"> {{ lang._('Refresh every 5 seconds') }}</label>
             </div>
-            <div>
-              <div class="wx-endpoint-list" style="margin-top:0;">
-                <div class="wx-endpoint-row"><span class="wx-method">GET</span><span class="wx-mono">/api/v1/status</span></div>
-                <div class="wx-endpoint-row"><span class="wx-method">POST</span><span class="wx-mono">/api/v1/send</span></div>
-                <div class="wx-endpoint-row"><span class="wx-method">GET</span><span class="wx-mono">/api/v1/events</span></div>
-              </div>
-            </div>
-          </div>
+            <pre id="wx-log-output" class="bridge-log" tabindex="0" aria-label="{{ lang._('Service logs') }}">{{ lang._('Loading…') }}</pre>
         </div>
-      </div>
-
-      <!-- ============ Settings ============ -->
-      <div id="wx-tab-settings" class="tab-pane fade">
-        {{ partial("layout_partials/base_form",['fields':generalForm,'id':'frm_general_settings']) }}
-        <div class="wx-save-bar">
-          <button id="btn-wx-save" class="btn btn-primary"><i class="fa fa-save"></i> {{ lang._('Save & Apply') }}</button>
-        </div>
-      </div>
-
-      <!-- ============ Logs ============ -->
-      <div id="wx-tab-logs" class="tab-pane fade">
-        <div class="wx-toolbar">
-          <select id="wx-log-lines" class="form-control" style="width:auto;">
-            <option value="100">100 {{ lang._('lines') }}</option>
-            <option value="250">250 {{ lang._('lines') }}</option>
-            <option value="500">500 {{ lang._('lines') }}</option>
-          </select>
-          <button id="btn-wx-logs-refresh" class="btn btn-default btn-sm"><i class="fa fa-refresh"></i> {{ lang._('Refresh') }}</button>
-          <button id="btn-wx-logs-copy" class="btn btn-default btn-sm"><i class="fa fa-copy"></i> {{ lang._('Copy') }}</button>
-          <label style="margin:0 0 0 8px; font-weight:500; font-size:12.5px; cursor:pointer; display:inline-flex; align-items:center; gap:5px;">
-            <input id="wx-logs-auto" type="checkbox" style="margin:0;" /> {{ lang._('Auto-refresh (5s)') }}
-          </label>
-        </div>
-        <pre id="wx-log-output" class="wx-log">{{ lang._('Loading...') }}</pre>
-      </div>
     </div>
-  </div>
 </div>

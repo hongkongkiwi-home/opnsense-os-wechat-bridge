@@ -10,6 +10,13 @@ OPNsense plugin + pure-Rust daemon (`wechatbridge-daemon`) that owns a WeChat
 Pure Rust — zero C dependencies (rustls + RustCrypto provider), mandatory for
 the FreeBSD cross-compile. See `docs/plan.md` for the full implementation plan.
 
+## Connect in OPNsense
+
+1. Open **Services → Messaging Bridges → WeChat → Settings**. Enable the bridge, review the listen address and port (default `0.0.0.0:9511`) and select **Save & Apply**.
+2. On **Overview**, choose **Generate QR code**. In WeChat, tap **+ → Scan**, scan the code and confirm on your phone. Enter the verification code if prompted.
+3. Send a **Text message** to a user ID or a remark without spaces. Choose **Notification** to use the saved Notify Target. If WeChat queues the message, check **Queued messages** before sending again.
+4. Use **API & webhooks** to copy the API token or test a configured webhook. Check **Logs** for connection problems. If the session expires, link again from **Overview**.
+
 ## Endpoint map
 
 | Scope | Routes | Auth |
@@ -33,7 +40,7 @@ alerts from cron jobs or shell scripts. OPNsense's notification pipeline
 accept plugin backends, so the bridge exposes a configd action instead; wire
 it through the standard cron scheduler:
 
-1. Set **Notify Target** on Services → WeChat Bridge (a contact name or user
+1. Set **Notify Target** under **Services → Messaging Bridges → WeChat → Settings** (a contact name or user
    ID; default is WeChat's file-transfer assistant `filehelper`).
 2. System → Settings → Cron → add a job:
    - Command: `/usr/local/sbin/configctl`

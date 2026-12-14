@@ -62,4 +62,4 @@ if [ -f /usr/local/etc/rc.syshook.d/start/92-wechatbridge ]; then
 fi
 EOF
 
-echo "==> Done! Open OPNsense GUI -> Services -> WeChat Bridge"
+echo "==> Done! Open OPNsense GUI -> Services -> Messaging Bridges -> WeChat"
