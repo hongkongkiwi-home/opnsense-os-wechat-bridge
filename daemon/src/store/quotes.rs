@@ -150,15 +150,21 @@ impl QuoteStore {
 
     /// Resolve an inbound ref_msg to display text (hermes adapter.py:572-608
     /// shape ladder, cache first): cached text → inline message_item text →
-    /// title → id marker.
+    /// title → id marker. When a cache hit carries `partial_text`, the
+    /// quoted SPAN wins (openclaw partial-quote.ts) with quotemd5
+    /// verification; an unverifiable span degrades to the cached full text.
     pub fn resolve_ref(
         &self,
         message_item_text: Option<&str>,
         title: Option<&str>,
         svr_id: Option<&str>,
+        partial: Option<&crate::ilink::types::PartialText>,
     ) -> Option<String> {
-        if let Some(hit) = self.lookup(svr_id, svr_id) {
-            return Some(hit);
+        if let Some(full) = self.lookup(svr_id, svr_id) {
+            if let Some(span) = partial.and_then(|p| resolve_partial(&full, p)) {
+                return Some(span);
+            }
+            return Some(full);
         }
         if let Some(t) = message_item_text.map(str::trim).filter(|t| !t.is_empty()) {
             return Some(t.to_string());
@@ -170,6 +176,73 @@ impl QuoteStore {
             .filter(|s| !s.is_empty())
             .map(|s| format!("[引用: msg {s}]"))
     }
+}
+
+/// Byte offset of the `occurrence`-th (0-based) `value` in `text`, starting
+/// at `from` (openclaw `nthIndexOf`). `None` when absent.
+fn nth_index(text: &str, value: &str, occurrence: u64, from: usize) -> Option<usize> {
+    if value.is_empty() || from > text.len() {
+        return None;
+    }
+    let mut pos = from;
+    let mut current = 0;
+    loop {
+        let found = pos + text.get(pos..)?.find(value)?;
+        if current == occurrence {
+            return Some(found);
+        }
+        pos = found + value.len();
+        current += 1;
+    }
+}
+
+/// One candidate span: find `start` at `startindex`, then `end` at
+/// `endindex` — scanned globally or only after the start fragment
+/// (openclaw's two observed `endindex` interpretations).
+fn partial_candidate(
+    full: &str,
+    partial: &crate::ilink::types::PartialText,
+    relative: bool,
+) -> Option<String> {
+    let start = nth_index(full, &partial.start, partial.startindex, 0)?;
+    let from = if relative {
+        start + partial.start.len()
+    } else {
+        0
+    };
+    let end = nth_index(full, &partial.end, partial.endindex, from)?;
+    if end < start {
+        return None;
+    }
+    full.get(start..end + partial.end.len()).map(str::to_string)
+}
+
+/// Resolve a quoted substring (openclaw `resolvePartialQuote`,
+/// partial-quote.ts:45-62): try the global interpretation first, then the
+/// relative one; `quotemd5` (when present) picks the bit-exact variant.
+/// `None` = unresolvable (caller falls back to the full cached text).
+pub fn resolve_partial(
+    full: &str,
+    partial: &crate::ilink::types::PartialText,
+) -> Option<String> {
+    if full.is_empty() || partial.start.is_empty() || partial.end.is_empty() {
+        return None;
+    }
+    let mut candidates: Vec<String> = Vec::new();
+    for relative in [false, true] {
+        if let Some(c) = partial_candidate(full, partial, relative)
+            && !candidates.contains(&c)
+        {
+            candidates.push(c);
+        }
+    }
+    if partial.quotemd5.is_empty() {
+        return candidates.into_iter().next();
+    }
+    let expected = partial.quotemd5.trim().to_ascii_lowercase();
+    candidates
+        .into_iter()
+        .find(|c| crate::ilink::media::hex_md5(c.as_bytes()).eq_ignore_ascii_case(&expected))
 }
 
 #[cfg(test)]
@@ -220,32 +293,136 @@ mod tests {
     }
 
     #[test]
+    fn resolve_partial_spans_global_then_relative() {
+        use crate::ilink::types::PartialText;
+        // Repeated fragments force the occurrence indexes to matter:
+        // "abc" appears at 0 and 4; "yz" appears at 2 and 10.
+        let full = "abc xyz abc yz";
+        // Global: start at occurrence 1 (index 8), end at occurrence 0 (index 2)
+        // is BEFORE it → rejected; occurrence 1 (index 10) works.
+        let p = PartialText {
+            start: "abc".into(),
+            end: "yz".into(),
+            startindex: 1,
+            endindex: 1,
+            quotemd5: String::new(),
+        };
+        assert_eq!(resolve_partial(full, &p).as_deref(), Some("abc yz"));
+        // No hash and a global-only resolution → global candidate first.
+        let p_global = PartialText {
+            start: "abc".into(),
+            end: "yz".into(),
+            startindex: 0,
+            endindex: 0,
+            quotemd5: String::new(),
+        };
+        assert_eq!(resolve_partial(full, &p_global).as_deref(), Some("abc xyz"));
+        // quotemd5 matching the resolved span → that span (single candidate
+        // here because start/end indexes collapse both interpretations).
+        let hash_span = "abc xyz";
+        let p_hash = PartialText {
+            start: "abc".into(),
+            end: "yz".into(),
+            startindex: 0,
+            endindex: 0,
+            quotemd5: crate::ilink::media::hex_md5(hash_span.as_bytes()),
+        };
+        assert_eq!(resolve_partial(full, &p_hash).as_deref(), Some(hash_span));
+        // endindex=0 puts `end` before the start under the global reading —
+        // the relative reading (scan after start) rescues the span.
+        let p_backwards = PartialText {
+            start: "abc".into(),
+            end: "yz".into(),
+            startindex: 1,
+            endindex: 0,
+            quotemd5: String::new(),
+        };
+        assert_eq!(resolve_partial(full, &p_backwards).as_deref(), Some("abc yz"));
+        // Missing fragments / empty hash-only → None.
+        let p_missing = PartialText {
+            start: "zzz".into(),
+            end: "yz".into(),
+            startindex: 0,
+            endindex: 0,
+            quotemd5: String::new(),
+        };
+        assert_eq!(resolve_partial(full, &p_missing), None);
+        // A hash that matches nothing → None (caller falls back to full).
+        let p_badhash = PartialText {
+            start: "abc".into(),
+            end: "yz".into(),
+            startindex: 0,
+            endindex: 0,
+            quotemd5: "0".repeat(32),
+        };
+        assert_eq!(resolve_partial(full, &p_badhash), None);
+    }
+
+    #[test]
+    fn resolve_ref_prefers_verified_span_over_full_text() {
+        let d = dir("partial-span");
+        let mut s = QuoteStore::load(&d).unwrap();
+        use crate::ilink::types::PartialText;
+        s.record(
+            77,
+            Some("svr-77"),
+            Some("preface quoted sentence tail"),
+            None,
+            1,
+        );
+        let span_text = "quoted sentence";
+        let p = PartialText {
+            start: "quoted".into(),
+            end: "sentence".into(),
+            startindex: 0,
+            endindex: 0,
+            quotemd5: crate::ilink::media::hex_md5(span_text.as_bytes()),
+        };
+        assert_eq!(
+            s.resolve_ref(None, None, Some("svr-77"), Some(&p)).as_deref(),
+            Some(span_text)
+        );
+        // Unverifiable span → full cached text.
+        let bad = PartialText {
+            quotemd5: "f".repeat(32),
+            ..p.clone()
+        };
+        assert_eq!(
+            s.resolve_ref(None, None, Some("svr-77"), Some(&bad)).as_deref(),
+            Some("preface quoted sentence tail")
+        );
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
     fn resolve_ref_shape_ladder() {
         let d = dir("ladder");
         let mut s = QuoteStore::load(&d).unwrap();
         s.record(55, Some("svr-55"), Some("cached original"), None, 1);
-        // Cache hit wins.
+        // Cache hit wins; a partial_text span wins over the full text.
         assert_eq!(
-            s.resolve_ref(Some("inline"), Some("title"), Some("svr-55")).as_deref(),
+            s.resolve_ref(Some("inline"), Some("title"), Some("svr-55"), None)
+                .as_deref(),
             Some("cached original")
         );
         // Inline message_item text next.
         assert_eq!(
-            s.resolve_ref(Some("inline text"), Some("title"), Some("svr-x")).as_deref(),
+            s.resolve_ref(Some("inline text"), Some("title"), Some("svr-x"), None)
+                .as_deref(),
             Some("inline text")
         );
         // Title-only shape.
         assert_eq!(
-            s.resolve_ref(None, Some("title only"), None).as_deref(),
+            s.resolve_ref(None, Some("title only"), None, None).as_deref(),
             Some("title only")
         );
         // Id-only shape → marker.
         assert_eq!(
-            s.resolve_ref(None, None, Some("svr-z")).as_deref(),
+            s.resolve_ref(None, None, Some("svr-z"), None).as_deref(),
             Some("[引用: msg svr-z]")
         );
         // Nothing at all → None.
-        assert_eq!(s.resolve_ref(None, None, None), None);
+        assert_eq!(s.resolve_ref(None, None, None, None), None);
         std::fs::remove_dir_all(&d).ok();
     }
 }

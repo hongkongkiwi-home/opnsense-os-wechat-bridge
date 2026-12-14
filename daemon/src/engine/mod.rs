@@ -514,7 +514,8 @@ impl Engine {
                 );
         }
         // Resolve the quoted reference (cache → inline item text → title →
-        // id marker; hermes adapter.py:572-608 shapes).
+        // id marker; hermes adapter.py:572-608 shapes) with partial_text
+        // span preference (openclaw partial-quote.ts).
         let quoted_text = m
             .item_list
             .as_deref()
@@ -529,7 +530,12 @@ impl Engine {
                 self.quotes
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .resolve_ref(item_text, r.title.as_deref(), r.svr_id.as_deref())
+                    .resolve_ref(
+                        item_text,
+                        r.title.as_deref(),
+                        r.svr_id.as_deref(),
+                        r.partial_text.as_ref(),
+                    )
             });
         let is_command = parsed
             .text

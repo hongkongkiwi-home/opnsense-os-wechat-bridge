@@ -266,6 +266,7 @@ mod tests {
                     message_item: None,
                     title: Some("quoted".into()),
                     svr_id: None,
+                    partial_text: None,
                 }),
                 extra: Default::default(),
             },

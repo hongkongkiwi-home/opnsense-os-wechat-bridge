@@ -466,6 +466,32 @@ pub struct RefMsg {
     /// Server message id of the quoted message (u64 as number or string).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub svr_id: Option<String>,
+    /// Optional metadata describing a selected substring of the quoted
+    /// message (openclaw PartialText, api/types.ts:155-161).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partial_text: Option<PartialText>,
+}
+
+/// Substring selection inside a quoted message's original text.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub struct PartialText {
+    /// Exact opening fragment of the selected span.
+    #[serde(default)]
+    pub start: String,
+    /// Exact closing fragment of the selected span.
+    #[serde(default)]
+    pub end: String,
+    /// Which occurrence of `start` (0-based) the span begins at.
+    #[serde(default)]
+    pub startindex: u64,
+    /// Which occurrence of `end` (0-based) the span ends at.
+    #[serde(default)]
+    pub endindex: u64,
+    /// md5 of the resolved span (hex) — disambiguates the two observed
+    /// `endindex` interpretations.
+    #[serde(default)]
+    pub quotemd5: String,
 }
 
 /// Request of `POST ilink/bot/sendmessage` (§sendmessage envelope).
