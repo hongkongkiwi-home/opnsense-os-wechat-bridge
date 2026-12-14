@@ -54,6 +54,10 @@ pub enum Event {
         to: String,
         count: usize,
     },
+    /// The TTL sweeper discarded buffered entries (one event per sweep).
+    DeliverySwept {
+        count: usize,
+    },
     /// ret=-14 from getupdates: the session is gone (re-QR required).
     SessionExpired,
     Login,
@@ -70,6 +74,13 @@ pub struct EngineOptions {
     pub stale_retry: Duration,
     /// Pending TTL for the normal class (WECHAT_PENDING_TTL_HOURS).
     pub pending_ttl_hours: u64,
+    /// Per-chunk outbound text cap (WECHAT_TEXT_CHUNK_LIMIT).
+    pub text_chunk_limit: usize,
+    /// Max entries one auto-flush / pull flush sends per pass. The
+    /// reserve-based 10-limit stops it earlier when the counter is spent.
+    pub flush_budget: usize,
+    /// How often the engine loop runs the TTL sweeper (0 disables it).
+    pub sweep_interval: Duration,
 }
 
 impl Default for EngineOptions {
@@ -79,6 +90,9 @@ impl Default for EngineOptions {
             send_spacing: Duration::from_millis(300),
             stale_retry: Duration::from_secs(3600),
             pending_ttl_hours: 72,
+            text_chunk_limit: crate::ilink::send::TEXT_CHUNK_LIMIT,
+            flush_budget: 20,
+            sweep_interval: Duration::from_secs(600),
         }
     }
 }
@@ -184,9 +198,11 @@ impl Engine {
     }
 
     /// The poll loop: spawns the Phase 1 poller and consumes its events,
-    /// fanning each out through the engine. Returns when the shutdown
-    /// watch fires, the poller stops (stale session with retry disabled),
-    /// or the poll channel closes.
+    /// fanning each out through the engine. A TTL sweeper runs on
+    /// `opts.sweep_interval` inside the same loop (buffering alone never
+    /// triggers it). Returns when the shutdown watch fires, the poller
+    /// stops (stale session with retry disabled), or the poll channel
+    /// closes.
     pub async fn run(self: Arc<Self>, shutdown: watch::Receiver<bool>) {
         let (tx, mut rx) = mpsc::unbounded_channel::<PollEvent>();
         let poller = Poller::new(
@@ -198,6 +214,15 @@ impl Engine {
             self.opts.stale_retry,
         );
         let poller_task = tokio::spawn(poller.run());
+        // TTL sweeper (§Task 2.4): expired pendings must be discarded by
+        // the running engine, not only by direct sweep_expired calls.
+        let sweeper_on = !self.opts.sweep_interval.is_zero();
+        let mut sweep = tokio::time::interval(if sweeper_on {
+            self.opts.sweep_interval
+        } else {
+            Duration::from_secs(3600)
+        });
+        sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut shutdown = shutdown;
         loop {
             let event = tokio::select! {
@@ -211,6 +236,10 @@ impl Engine {
                     Some(ev) => ev,
                     None => break,
                 },
+                _ = sweep.tick(), if sweeper_on => {
+                    self.run_sweep();
+                    continue;
+                }
             };
             if matches!(event, PollEvent::SessionExpired) {
                 self.handle_session_expired();
@@ -223,6 +252,27 @@ impl Engine {
             self.handle_poll_event(event).await;
         }
         let _ = poller_task.await;
+    }
+
+    /// One TTL sweep pass; fans a delivery event out only when entries
+    /// were discarded.
+    fn run_sweep(&self) {
+        let swept = self.gate.sweep_expired(unix_now());
+        if swept.is_empty() {
+            return;
+        }
+        log::info!("ttl sweeper discarded {} buffered entries", swept.len());
+        let _ = self.bus.send(Event::DeliverySwept { count: swept.len() });
+        self.webhook.emit(
+            "delivery.swept",
+            None,
+            serde_json::json!({
+                "event": "delivery.swept",
+                "account_id": self.account_id,
+                "count": swept.len(),
+                "timestamp": unix_now(),
+            }),
+        );
     }
 
     /// One poll event → the §Task 2.5 inbound path.
@@ -263,13 +313,12 @@ impl Engine {
         };
         let from = m.from_user_id.clone().unwrap_or_default();
         let parsed = &entry.parsed;
-        let _ = self.contacts.on_inbound(
-            &from,
-            parsed.from_name.as_deref(),
-            None,
-            m.context_token.as_deref(),
-        );
-        let to_flush = self.gate.on_inbound(&from).unwrap_or_default();
+        // Single call site for the contacts upsert + counter reset (the
+        // gate owns it; calling it twice per message double-persists).
+        let to_flush = self
+            .gate
+            .on_inbound(&from, parsed.from_name.as_deref(), None, m.context_token.as_deref())
+            .unwrap_or_default();
         let _ = self.bus.send(Event::MessageReceived {
             seq: entry.seq,
             from: from.clone(),
@@ -326,12 +375,16 @@ impl Engine {
     }
 
     /// Bot-echo delivery confirmation (§Task 2.5): a message_id we sent and
-    /// are awaiting flips its delivery stage to `confirmed`.
+    /// are awaiting flips its delivery stage to `confirmed`. Echo-race
+    /// fallback: an echo that arrives before the send registered its await
+    /// is matched by scanning the stage map for a Direct/Pulled stage
+    /// carrying the id, instead of being dropped.
     pub fn handle_echo(&self, message_id: u64) {
         let delivery_id = {
             let mut awaiting = self.echo_awaiting.lock().unwrap_or_else(|e| e.into_inner());
             awaiting.remove(&message_id)
-        };
+        }
+        .or_else(|| self.gate.confirm_by_message_id(message_id));
         if let Some(delivery_id) = delivery_id {
             self.gate
                 .record_stage(&delivery_id, delivery::DeliveryStage::Confirmed { message_id });
@@ -351,6 +404,27 @@ impl Engine {
             }
         }
         awaiting.insert(message_id, delivery_id);
+    }
+
+    /// Fan one sent message out to the bus + webhook (same shape for
+    /// direct sends and flushed pendings — §Canonical message.sent).
+    pub(crate) fn fan_out_message_sent(&self, to: &str, message_id: Option<u64>, stage: delivery::DeliveryStage) {
+        let _ = self.bus.send(Event::MessageSent {
+            to: to.to_string(),
+            message_id,
+        });
+        self.webhook.emit_user(
+            "message.sent",
+            to,
+            message_id,
+            serde_json::json!({
+                "event": "message.sent",
+                "account_id": self.account_id,
+                "to": to,
+                "message_id": message_id,
+                "stage": stage,
+            }),
+        );
     }
 
     fn handle_session_expired(&self) {
@@ -465,6 +539,19 @@ mod tests {
     }
 
     fn fixture_with(name: &str, auto_flush: bool, allowed: &[&str], stale_retry: Duration) -> Fixture {
+        fixture_opts(
+            name,
+            EngineOptions {
+                auto_flush,
+                send_spacing: Duration::ZERO,
+                stale_retry,
+                ..Default::default()
+            },
+            allowed,
+        )
+    }
+
+    fn fixture_opts(name: &str, opts: EngineOptions, allowed: &[&str]) -> Fixture {
         let dir = tempdir(name);
         let ilink = Arc::new(FakeTransport::new(vec![]));
         // Looping: every accepted POST replays 200 {"ok":true} forever.
@@ -479,19 +566,7 @@ mod tests {
             Duration::ZERO,
             5,
         );
-        let engine = Engine::new(
-            &dir,
-            &sample_session("acct-10001"),
-            EngineOptions {
-                auto_flush,
-                send_spacing: Duration::ZERO,
-                stale_retry,
-                pending_ttl_hours: 72,
-            },
-            ilink.clone(),
-            webhook,
-        )
-        .unwrap();
+        let engine = Engine::new(&dir, &sample_session("acct-10001"), opts, ilink.clone(), webhook).unwrap();
         Fixture { dir, engine, ilink, hooks }
     }
 
@@ -872,10 +947,28 @@ mod tests {
             .collect();
         assert_eq!(sent_texts, vec!["first", "second"], "oldest flushed first");
 
-        match next_event_matching(&mut events, |ev| matches!(ev, Event::DeliveryFlushed { .. }), "DeliveryFlushed").await {
-            Event::DeliveryFlushed { to, count } => assert_eq!((to.as_str(), count), ("u@im.wechat", 2)),
-            other => panic!("wrong event {other:?}"),
+        // Per-message message.sent events (same shape as direct sends),
+        // then the batch DeliveryFlushed. The reply's own MessageReceived
+        // fans out before the flush events.
+        let mut sent_ids = Vec::new();
+        let flushed;
+        loop {
+            match next_event(&mut events, "flush events").await {
+                Event::MessageSent { to, message_id } => {
+                    assert_eq!(to, "u@im.wechat");
+                    sent_ids.push(message_id);
+                }
+                Event::DeliveryFlushed { to, count } => {
+                    assert_eq!(to, "u@im.wechat");
+                    flushed = Some(count);
+                    break;
+                }
+                Event::MessageReceived { .. } | Event::EchoConfirmed { .. } => continue,
+                other => panic!("unexpected event {other:?}"),
+            }
         }
+        assert_eq!(sent_ids, vec![Some(5001), Some(5002)], "one message.sent per flushed entry");
+        assert_eq!(flushed, Some(2));
         wait_for_hook_event(&fx.hooks, "delivery.flushed").await;
         let _ = std::fs::remove_dir_all(&fx.dir);
     }
@@ -977,8 +1070,319 @@ mod tests {
             .await;
         assert_eq!(resp, SendResponse::AcceptedUnconfirmed);
         assert_eq!(fx.ilink.request_count(), 1, "no auto-retry after timeout");
-        assert_eq!(fx.engine.contacts.get("u@im.wechat").unwrap().consecutive_sends, 0,
-            "uncertain never bumps the counter");
+        assert_eq!(fx.engine.contacts.get("u@im.wechat").unwrap().consecutive_sends, 1,
+            "uncertain counts its chunk (conservative delivered-assumption)");
+        let _ = std::fs::remove_dir_all(&fx.dir);
+    }
+
+    #[tokio::test]
+    async fn chunked_send_counts_each_upstream_message() {
+        let fx = fixture("chunkcount", true);
+        let msg = inbound_msg(1001, "u@im.wechat", "ping", "ctx-1");
+        fx.engine.handle_poll_event(PollEvent::Messages(vec![msg])).await;
+        // 9000 chars at the 4000 default → 3 upstream messages, one API
+        // call. The >1800-char text also triggers the typing hook: its
+        // getconfig ticket fetch fails (Io) and is skipped, one request
+        // per hook.
+        let text = "a".repeat(9000);
+        fx.ilink.push(Scripted2::Io("no typing ticket".into()));
+        for i in 0..3 {
+            fx.ilink.push(send_ok(6000 + i));
+        }
+        fx.ilink.push(Scripted2::Io("no typing ticket".into()));
+        let resp = fx
+            .engine
+            .send_text(SendRequest {
+                to_query: "u@im.wechat",
+                text: &text,
+                source: "api",
+                request_id: None,
+                allow_buffer: true,
+            })
+            .await;
+        assert!(matches!(resp, SendResponse::Direct { message_id: 6002, .. }));
+        assert_eq!(fx.ilink.request_count(), 5, "typing hook (2) + three chunks");
+        assert_eq!(
+            fx.engine.contacts.get("u@im.wechat").unwrap().consecutive_sends, 3,
+            "the reply-limit counter counts MESSAGES, not API calls"
+        );
+        let _ = std::fs::remove_dir_all(&fx.dir);
+    }
+
+    #[tokio::test]
+    async fn text_chunk_limit_knob_chunks_small_texts() {
+        let fx = fixture_opts(
+            "chunkknob",
+            EngineOptions {
+                auto_flush: true,
+                send_spacing: Duration::ZERO,
+                stale_retry: Duration::from_secs(3600),
+                text_chunk_limit: 50,
+                ..Default::default()
+            },
+            &[],
+        );
+        let msg = inbound_msg(1001, "u@im.wechat", "ping", "ctx-1");
+        fx.engine.handle_poll_event(PollEvent::Messages(vec![msg])).await;
+        let text = "a".repeat(120);
+        for i in 0..3 {
+            fx.ilink.push(send_ok(i + 1));
+        }
+        let resp = fx
+            .engine
+            .send_text(SendRequest {
+                to_query: "u@im.wechat",
+                text: &text,
+                source: "api",
+                request_id: None,
+                allow_buffer: true,
+            })
+            .await;
+        assert!(matches!(resp, SendResponse::Direct { message_id: 3, .. }));
+        assert_eq!(fx.ilink.request_count(), 3, "limit 50 chunks 120 chars into 3");
+        let lens: Vec<usize> = (0..3)
+            .map(|i| {
+                fx.ilink.request(i).body_json()["msg"]["item_list"][0]["text_item"]["text"]
+                    .as_str()
+                    .unwrap()
+                    .chars()
+                    .count()
+            })
+            .collect();
+        assert_eq!(lens, vec![50, 50, 20]);
+        let _ = std::fs::remove_dir_all(&fx.dir);
+    }
+
+    #[tokio::test]
+    async fn concurrent_duplicate_request_id_sends_exactly_once() {
+        // Spacing forces task 1 to yield mid-send so task 2 passes the
+        // pre-lock check first — the race the double-check must absorb.
+        let fx = fixture_opts(
+            "dupe",
+            EngineOptions {
+                auto_flush: true,
+                send_spacing: Duration::from_millis(20),
+                stale_retry: Duration::from_secs(3600),
+                ..Default::default()
+            },
+            &[],
+        );
+        let msg = inbound_msg(1001, "u@im.wechat", "ping", "ctx-1");
+        fx.engine.handle_poll_event(PollEvent::Messages(vec![msg])).await;
+        fx.ilink.push(send_ok(2002));
+        let e1 = fx.engine.clone();
+        let t1 = tokio::spawn(async move {
+            e1.send_text(SendRequest {
+                to_query: "u@im.wechat",
+                text: "hi",
+                source: "api",
+                request_id: Some("rd"),
+                allow_buffer: true,
+            })
+            .await
+        });
+        let e2 = fx.engine.clone();
+        let t2 = tokio::spawn(async move {
+            e2.send_text(SendRequest {
+                to_query: "u@im.wechat",
+                text: "hi",
+                source: "api",
+                request_id: Some("rd"),
+                allow_buffer: true,
+            })
+            .await
+        });
+        let (r1, r2) = (t1.await.unwrap(), t2.await.unwrap());
+        let directs = [&r1, &r2].iter().filter(|r| matches!(r, SendResponse::Direct { .. })).count();
+        let replays = [&r1, &r2].iter().filter(|r| matches!(r, SendResponse::Replayed { .. })).count();
+        assert_eq!(directs, 1, "exactly one upstream send: {r1:?} / {r2:?}");
+        assert_eq!(replays, 1, "second arrival replays: {r1:?} / {r2:?}");
+        assert_eq!(fx.ilink.request_count(), 1, "transport saw exactly one sendmessage");
+        let _ = std::fs::remove_dir_all(&fx.dir);
+    }
+
+    #[tokio::test]
+    async fn crash_mid_send_records_intent_and_blocks_resend() {
+        let fx = fixture("idemintent", true);
+        let msg = inbound_msg(1001, "u@im.wechat", "ping", "ctx-1");
+        fx.engine.handle_poll_event(PollEvent::Messages(vec![msg])).await;
+        // The send hangs mid-flight; claim_request_id already recorded the
+        // intent before the send future ran.
+        fx.ilink.push(Scripted2::Hang);
+        fx.ilink.push(send_ok(7)); // must never be consumed
+        let engine = fx.engine.clone();
+        let t = tokio::spawn(async move {
+            engine
+                .send_text(SendRequest {
+                    to_query: "u@im.wechat",
+                    text: "hi",
+                    source: "api",
+                    request_id: Some("ri"),
+                    allow_buffer: true,
+                })
+                .await
+        });
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while fx.ilink.request_count() == 0 {
+            assert!(Instant::now() < deadline, "send never reached the transport");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // "Crash": the sender task dies mid-send; the intent survives.
+        t.abort();
+        let resp = fx
+            .engine
+            .send_text(SendRequest {
+                to_query: "u@im.wechat",
+                text: "hi",
+                source: "api",
+                request_id: Some("ri"),
+                allow_buffer: true,
+            })
+            .await;
+        assert_eq!(
+            resp,
+            SendResponse::Replayed {
+                stage: DeliveryStage::AcceptedUnconfirmed,
+                buffered: false,
+            },
+            "in-flight intent replays instead of re-sending"
+        );
+        assert_eq!(fx.ilink.request_count(), 1, "never re-sent after the crash");
+        let _ = std::fs::remove_dir_all(&fx.dir);
+    }
+
+    #[tokio::test]
+    async fn ttl_sweeper_discards_from_the_engine_loop() {
+        let dir = tempdir("sweep");
+        let ilink = Arc::new(FakeTransport::new_looping(vec![json_resp(serde_json::json!(
+            {"ret": 0, "get_updates_buf": "c", "msgs": []}
+        ))]));
+        let hooks = Arc::new(FakeTransport::new_looping(vec![json_resp(
+            serde_json::json!({"ok": true}),
+        )]));
+        let (webhook, _handle) = WebhookDispatcher::start(
+            hooks.clone(),
+            Some("http://127.0.0.1:9123/hook".into()),
+            "hook-secret".into(),
+            Arc::new(Vec::new()),
+            Duration::ZERO,
+            5,
+        );
+        let engine = Engine::new(
+            &dir,
+            &sample_session("acct-10001"),
+            EngineOptions {
+                auto_flush: true,
+                send_spacing: Duration::ZERO,
+                stale_retry: Duration::from_secs(3600),
+                sweep_interval: Duration::from_millis(30),
+                ..Default::default()
+            },
+            ilink,
+            webhook,
+        )
+        .unwrap();
+        let e = engine
+            .gate
+            .buffer(
+                "u@im.wechat",
+                "text",
+                serde_json::json!({"text": "old"}),
+                "api",
+                crate::store::pending::BlockedReason::Quota10,
+                None,
+                None,
+                false,
+            )
+            .unwrap();
+        let past = unix_now() - 73 * 3600;
+        engine
+            .pending
+            .update(&e.id, |p| {
+                p.created_at = past;
+                p.updated_at = past;
+                true
+            })
+            .unwrap();
+        let mut events = engine.subscribe();
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let eng = engine.clone();
+        let run_task = tokio::spawn(async move { eng.run(shutdown_rx).await });
+        // The loop (not a direct sweep_expired call) discards the entry
+        // and fans out one delivery event for the sweep.
+        match next_event_matching(&mut events, |ev| matches!(ev, Event::DeliverySwept { .. }), "DeliverySwept").await {
+            Event::DeliverySwept { count } => assert_eq!(count, 1),
+            other => panic!("wrong event {other:?}"),
+        }
+        assert_eq!(
+            engine.pending.get(&e.id).unwrap().state,
+            crate::store::pending::PendingState::Discarded,
+            "discarded by the engine loop"
+        );
+        let _ = shutdown_tx.send(true);
+        let _ = run_task.await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn auto_flush_stops_at_the_refilled_limit() {
+        let fx = fixture("flushquota", true);
+        let mut events = fx.engine.subscribe();
+        let msg = inbound_msg(1001, "u@im.wechat", "ping", "ctx-1");
+        fx.engine.handle_poll_event(PollEvent::Messages(vec![msg])).await;
+        let _ = events.try_recv();
+        // Prime the contact over the limit, then build a backlog of 30
+        // buffered entries (no upstream calls while buffered).
+        for _ in 0..10 {
+            fx.engine.contacts.record_send("u@im.wechat", crate::store::contacts::DeliveryStatus::Normal).unwrap();
+        }
+        for i in 0..30 {
+            let resp = fx
+                .engine
+                .send_text(SendRequest {
+                    to_query: "u@im.wechat",
+                    text: &format!("m{i}"),
+                    source: "api",
+                    request_id: None,
+                    allow_buffer: true,
+                })
+                .await;
+            assert!(matches!(resp, SendResponse::Buffered { .. }));
+        }
+        assert_eq!(fx.engine.pending.pending_for("u@im.wechat").len(), 30);
+        // Script exactly 10 acks: the reply resets the counter and the
+        // flush must stop at the refilled limit, leaving 11+ Pending.
+        for i in 0..10 {
+            fx.ilink.push(send_ok(7000 + i));
+        }
+        drain_events(&mut events);
+        let reply = inbound_msg(3001, "u@im.wechat", "hi", "ctx-2");
+        fx.engine.handle_poll_event(PollEvent::Messages(vec![reply])).await;
+        assert_eq!(fx.engine.pending.pending_for("u@im.wechat").len(), 20, "entries 11+ remain Pending");
+        match next_event_matching(&mut events, |ev| matches!(ev, Event::DeliveryFlushed { .. }), "DeliveryFlushed").await {
+            Event::DeliveryFlushed { to, count } => assert_eq!((to.as_str(), count), ("u@im.wechat", 10)),
+            other => panic!("wrong event {other:?}"),
+        }
+        assert_eq!(fx.engine.contacts.get("u@im.wechat").unwrap().consecutive_sends, 10);
+        let _ = std::fs::remove_dir_all(&fx.dir);
+    }
+
+    #[tokio::test]
+    async fn echo_before_await_registration_still_confirms() {
+        let fx = fixture("echorace", true);
+        // A Direct stage exists but no echo await was registered (the race).
+        fx.engine.gate.record_stage("out-4242", DeliveryStage::Direct { message_id: 4242 });
+        let mut events = fx.engine.subscribe();
+        fx.engine.handle_poll_event(PollEvent::Echoes(vec![4242])).await;
+        assert_eq!(
+            fx.engine.gate.stage_of("out-4242"),
+            Some(DeliveryStage::Confirmed { message_id: 4242 }),
+            "echo race: stage flipped via the fallback scan, not dropped"
+        );
+        match next_event(&mut events, "EchoConfirmed").await {
+            Event::EchoConfirmed { message_id } => assert_eq!(message_id, 4242),
+            other => panic!("wrong event {other:?}"),
+        }
         let _ = std::fs::remove_dir_all(&fx.dir);
     }
 

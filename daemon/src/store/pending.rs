@@ -40,8 +40,6 @@ pub enum BlockedReason {
     Muted,
     /// Hard upstream failure other than the rate limit.
     SendError,
-    /// A request_id replayed with a different payload fingerprint.
-    IdempotencyConflict,
 }
 
 /// One buffered outbound message. `payload` is the send parameters as a
@@ -182,6 +180,20 @@ impl PendingStore {
     /// Buffered (never sent) entries for one contact, oldest first.
     pub fn pending_for(&self, user_id: &str) -> Vec<PendingEntry> {
         self.list(|e| e.to == user_id && e.state == PendingState::Pending)
+    }
+
+    /// Remove every entry for which `keep` returns false (housekeeping:
+    /// the TTL sweeper prunes long-dead terminal-state entries). Returns
+    /// how many were removed; persists only on actual removal.
+    pub fn prune(&self, keep: impl Fn(&PendingEntry) -> bool) -> std::io::Result<usize> {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let before = inner.len();
+        inner.retain(|e| keep(e));
+        let removed = before - inner.len();
+        if removed > 0 {
+            self.persist(&inner)?;
+        }
+        Ok(removed)
     }
 
     pub fn total(&self) -> usize {

@@ -34,6 +34,10 @@ base64 = "0.22"
 uuid = { version = "1", features = ["v4"] }
 percent-encoding = "2"
 
+[dev-dependencies]
+# `util` feature for ServiceExt::oneshot in router tests (mcp/ and api/).
+tower = { version = "0.5", features = ["util"] }
+
 [profile.release]
 opt-level = 2
 lto = true

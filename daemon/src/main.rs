@@ -19,6 +19,11 @@ mod store;
 /// Signed webhook dispatcher; `configured()`/Clone gain API consumers here.
 #[allow(dead_code)]
 mod webhook;
+/// MCP server for downstream agents (Phase 3b). The permission-gated
+/// router mounts into the Phase 3 API router; tools call the same engine
+/// capabilities the REST API exposes.
+#[allow(dead_code)]
+mod mcp;
 /// Embedded single-file web UI (`/ui`).
 mod webui;
 

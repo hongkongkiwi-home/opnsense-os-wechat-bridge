@@ -56,6 +56,23 @@ pub struct Config {
     /// probes again (WECHAT_STALE_RETRY_HOURS, default 1; 0 = stop until
     /// re-login). Deviation from muse's hard-coded 1 h keep-trying.
     pub stale_retry_hours: u64,
+    /// Expose the MCP server for downstream agents (WECHAT_MCP_ENABLED,
+    /// default 0). Serves JSON-RPC at /mcp next to the REST API (Phase 3b).
+    pub mcp_enabled: bool,
+    /// MCP bearer token (WECHAT_MCP_TOKEN); generated and stored in
+    /// data_dir/mcp-token when absent. Kept separate from the REST API token
+    /// so agent access can be revoked without touching API consumers.
+    pub mcp_token: Option<String>,
+    /// Optional MCP-specific CIDR allow-list (WECHAT_MCP_ALLOWED_CIDR).
+    /// Falls back to allowed_cidrs when unset.
+    pub mcp_allowed_cidrs: Vec<(IpAddr, u8)>,
+    /// MCP permission preset (WECHAT_MCP_PRESET): readonly|agent|full
+    /// (default full — all tools including QR login/logout; narrow this for
+    /// untrusted agents).
+    pub mcp_preset: String,
+    /// Explicit MCP tool allow-list (WECHAT_MCP_TOOLS, comma separated);
+    /// overrides the preset entirely when non-empty.
+    pub mcp_tools: Vec<String>,
 }
 
 fn parse_cidrs(raw: &str) -> Result<Vec<(IpAddr, u8)>, String> {
@@ -128,6 +145,7 @@ impl Config {
             .parse()
             .map_err(|_| format!("invalid WECHAT_SEND_SPACING_MS '{spacing_raw}'"))?;
         let allowed_cidrs = parse_cidrs(&get("WECHAT_ALLOWED_CIDR", ""))?;
+        let mcp_allowed_cidrs = parse_cidrs(&get("WECHAT_MCP_ALLOWED_CIDR", ""))?;
         let markdown_mode = get("WECHAT_MARKDOWN_MODE", "raw");
         if markdown_mode != "raw" && markdown_mode != "strip" {
             return Err(format!(
@@ -159,6 +177,11 @@ impl Config {
             stale_retry_hours: get("WECHAT_STALE_RETRY_HOURS", "1")
                 .parse()
                 .map_err(|_| "invalid WECHAT_STALE_RETRY_HOURS (want hours)".to_string())?,
+            mcp_enabled: get("WECHAT_MCP_ENABLED", "0") == "1",
+            mcp_token: get_opt("WECHAT_MCP_TOKEN"),
+            mcp_allowed_cidrs,
+            mcp_preset: get("WECHAT_MCP_PRESET", "full"),
+            mcp_tools: comma_list(&get("WECHAT_MCP_TOOLS", "")),
             allowed_cidrs,
             data_dir,
         })
@@ -204,13 +227,41 @@ impl Config {
         }
     }
 
-    /// True when the remote IP is allowed to call the API.
+    /// Loads the MCP token from the explicit env, the mcp-token file, or
+    /// generates one — same contract as [`Self::resolve_token`], but a
+    /// separate secret so agents can be revoked independently of API users.
     #[allow(dead_code)]
-    pub fn ip_allowed(&self, ip: IpAddr) -> bool {
-        if self.allowed_cidrs.is_empty() {
+    pub fn resolve_mcp_token(&self) -> Result<String, String> {
+        if let Some(t) = self.mcp_token.as_deref().filter(|t| t.len() >= 16) {
+            return Ok(t.to_string());
+        }
+        let token_file = self.data_dir.join("mcp-token");
+        if let Ok(existing) = std::fs::read_to_string(&token_file) {
+            let trimmed = existing.trim().to_string();
+            if trimmed.len() >= 16 {
+                return Ok(trimmed);
+            }
+        }
+        let token = uuid::Uuid::new_v4().simple().to_string();
+        std::fs::create_dir_all(&self.data_dir)
+            .map_err(|e| format!("cannot create {}: {e}", self.data_dir.display()))?;
+        std::fs::write(&token_file, format!("{token}\n"))
+            .map_err(|e| format!("cannot write {}: {e}", token_file.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&token_file, std::fs::Permissions::from_mode(0o600));
+        }
+        log::info!("generated new MCP token in {}", token_file.display());
+        Ok(token)
+    }
+
+    /// True when `ip` matches any CIDR in `list`; an empty list allows all.
+    fn cidr_allows(list: &[(IpAddr, u8)], ip: IpAddr) -> bool {
+        if list.is_empty() {
             return true;
         }
-        self.allowed_cidrs.iter().any(|(base, bits)| match (base, ip) {
+        list.iter().any(|(base, bits)| match (base, ip) {
             (IpAddr::V4(b), IpAddr::V4(i)) => {
                 let b = u32::from(*b);
                 let i = u32::from(i);
@@ -225,6 +276,23 @@ impl Config {
             }
             _ => false,
         })
+    }
+
+    /// True when the remote IP is allowed to call the API.
+    #[allow(dead_code)]
+    pub fn ip_allowed(&self, ip: IpAddr) -> bool {
+        Self::cidr_allows(&self.allowed_cidrs, ip)
+    }
+
+    /// True when the remote IP may reach the MCP endpoint: the
+    /// MCP-specific list when set, otherwise the global API list.
+    #[allow(dead_code)]
+    pub fn mcp_ip_allowed(&self, ip: IpAddr) -> bool {
+        if self.mcp_allowed_cidrs.is_empty() {
+            Self::cidr_allows(&self.allowed_cidrs, ip)
+        } else {
+            Self::cidr_allows(&self.mcp_allowed_cidrs, ip)
+        }
     }
 }
 
@@ -254,6 +322,11 @@ mod tests {
             ilink_cdn_base_url: DEFAULT_ILINK_CDN_BASE_URL.into(),
             pending_ttl_hours: 72,
             stale_retry_hours: 1,
+            mcp_enabled: false,
+            mcp_token: None,
+            mcp_allowed_cidrs: Vec::new(),
+            mcp_preset: "full".into(),
+            mcp_tools: Vec::new(),
         }
     }
 
@@ -380,5 +453,63 @@ mod tests {
 
         cfg.token = Some("a-very-long-explicit-token-value".into());
         assert_eq!(cfg.resolve_token().unwrap(), "a-very-long-explicit-token-value");
+    }
+
+    #[test]
+    fn mcp_defaults_and_overrides() {
+        let cfg = Config::from_lookup(|_| None).unwrap();
+        assert!(!cfg.mcp_enabled);
+        assert_eq!(cfg.mcp_token, None);
+        assert_eq!(cfg.mcp_preset, "full");
+        assert!(cfg.mcp_tools.is_empty());
+        assert!(cfg.mcp_allowed_cidrs.is_empty());
+
+        let map: HashMap<String, String> = [
+            ("WECHAT_MCP_ENABLED", "1"),
+            ("WECHAT_MCP_PRESET", "readonly"),
+            ("WECHAT_MCP_TOOLS", "send_text, list_contacts ,,"),
+            ("WECHAT_MCP_ALLOWED_CIDR", "127.0.0.0/8"),
+        ]
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        let cfg = Config::from_lookup(|k| map.get(k).cloned()).unwrap();
+        assert!(cfg.mcp_enabled);
+        assert_eq!(cfg.mcp_preset, "readonly");
+        assert_eq!(cfg.mcp_tools, vec!["send_text", "list_contacts"]);
+        assert_eq!(cfg.mcp_allowed_cidrs, parse_cidrs("127.0.0.0/8").unwrap());
+        // MCP-specific CIDR set: loopback passes, a foreign address fails.
+        assert!(cfg.mcp_ip_allowed(IpAddr::V4(Ipv4Addr::LOCALHOST)));
+        assert!(!cfg.mcp_ip_allowed(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 5))));
+
+        // No MCP-specific list → falls back to the global API list.
+        let mut cfg = test_cfg(parse_cidrs("10.0.0.0/8").unwrap());
+        assert!(cfg.mcp_ip_allowed(IpAddr::V4(Ipv4Addr::new(10, 1, 2, 3))));
+        assert!(!cfg.mcp_ip_allowed(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 5))));
+        // MCP-specific list overrides the global one entirely.
+        cfg.mcp_allowed_cidrs = parse_cidrs("127.0.0.0/8").unwrap();
+        assert!(!cfg.mcp_ip_allowed(IpAddr::V4(Ipv4Addr::new(10, 1, 2, 3))));
+    }
+
+    #[test]
+    fn mcp_token_resolve_uses_own_file() {
+        let dir = std::env::temp_dir().join(format!("wechatbridge-test-{}", uuid::Uuid::new_v4()));
+        let mut cfg = test_cfg(Vec::new());
+        cfg.data_dir = dir.clone();
+        // Keep the API token out of the picture: resolve it first so the
+        // api-token file exists, then check the MCP token lands separately.
+        let _api = cfg.resolve_token().unwrap();
+        let mcp = cfg.resolve_mcp_token().unwrap();
+        assert!(mcp.len() >= 16);
+        assert_ne!(mcp, _api);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("mcp-token")).unwrap().trim(),
+            mcp
+        );
+        assert_eq!(cfg.resolve_mcp_token().unwrap(), mcp);
+        // Explicit env token wins over the file.
+        cfg.mcp_token = Some("explicit-mcp-token-0123456789".into());
+        assert_eq!(cfg.resolve_mcp_token().unwrap(), "explicit-mcp-token-0123456789");
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

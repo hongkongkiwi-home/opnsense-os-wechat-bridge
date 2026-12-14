@@ -4,7 +4,7 @@
 //! lands with the Phase 3 send API; today only text pendings flush.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use futures_util::future::BoxFuture;
@@ -22,8 +22,12 @@ use super::delivery::{
 };
 
 /// Per-contact single-flight: one tokio Mutex per user_id, created lazily.
+/// Entries hold Weak handles and are pruned when the last waiter drops,
+/// so idle contacts do not pin a mutex each (weak-upgrade pattern: the
+/// map lock serializes create-vs-reuse, so two callers never build two
+/// mutexes for one contact).
 pub struct MutexMap {
-    inner: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    inner: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
 }
 
 impl MutexMap {
@@ -37,10 +41,13 @@ impl MutexMap {
     /// map lock across the send).
     pub fn lock_for(&self, user_id: &str) -> Arc<tokio::sync::Mutex<()>> {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner
-            .entry(user_id.to_string())
-            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-            .clone()
+        inner.retain(|_, w| w.strong_count() > 0);
+        if let Some(arc) = inner.get(user_id).and_then(Weak::upgrade) {
+            return arc;
+        }
+        let arc = Arc::new(tokio::sync::Mutex::new(()));
+        inner.insert(user_id.to_string(), Arc::downgrade(&arc));
+        arc
     }
 }
 
@@ -129,6 +136,7 @@ struct SendCtx {
     contacts: Arc<ContactStore>,
     spacing: GlobalSpacing,
     chunk_spacing: Duration,
+    text_chunk_limit: usize,
 }
 
 impl SendCtx {
@@ -149,7 +157,7 @@ impl SendCtx {
         {
             log::debug!("typing start skipped for {to}: {e}");
         }
-        let outcome = send_text(&*self.transport, &self.headers, to, text, ctx_token, client_id, self.chunk_spacing).await;
+        let outcome = send_text(&*self.transport, &self.headers, to, text, ctx_token, client_id, self.chunk_spacing, self.text_chunk_limit).await;
         if long
             && let Err(e) =
                 send_typing(&*self.transport, &self.headers, &self.typing, to, ctx_token, TypingState::Stop).await
@@ -169,6 +177,7 @@ impl Engine {
             contacts: self.contacts.clone(),
             spacing: self.spacing.clone(),
             chunk_spacing: self.opts.send_spacing,
+            text_chunk_limit: self.opts.text_chunk_limit,
         }
     }
 
@@ -179,6 +188,9 @@ impl Engine {
             Err(e) => return SendResponse::Failed { error: e },
         };
         let fp = fingerprint(&user_id, req.text, req.source);
+        // Fast path for already-completed sends, checked before the lock.
+        // The authoritative check happens under the per-contact lock
+        // below (double-checked locking at the serialization point).
         if let Some(request_id) = req.request_id {
             match self.gate.check_request_id(request_id, &fp) {
                 IdemCheck::Replay(r) => {
@@ -194,6 +206,24 @@ impl Engine {
         // Single-flight per contact: concurrent sends to one user queue up.
         let contact_lock = self.single_flight.lock_for(&user_id);
         let _guard = contact_lock.lock().await;
+        // Double-checked idempotency (muse send-ledger parity): two
+        // concurrent same-request_id sends both pass the fast path above,
+        // but only the first claim under the lock proceeds to a send.
+        // `claim_request_id` records the send intent atomically with the
+        // check — before the send future runs — so a crash mid-send still
+        // leaves the request replayable instead of re-sendable.
+        if let Some(request_id) = req.request_id {
+            match self.gate.claim_request_id(request_id, &fp) {
+                IdemCheck::Replay(r) => {
+                    return SendResponse::Replayed {
+                        stage: r.stage,
+                        buffered: r.buffered,
+                    };
+                }
+                IdemCheck::Conflict => return SendResponse::IdempotencyConflict,
+                IdemCheck::First => {} // intent recorded; send may begin
+            }
+        }
         match self.gate.reserve(&user_id) {
             Decision::Buffer { reason } => {
                 if !req.allow_buffer {
@@ -263,7 +293,7 @@ impl Engine {
                     self.gate.record_request_id(request_id, &fp, stage.clone(), false);
                 }
                 match &outcome {
-                    SendOutcome::Sent { message_id } => {
+                    SendOutcome::Sent { message_id, .. } => {
                         // Await the bot echo for confirmation; the delivery
                         // id is the request_id (or a synthetic one).
                         let delivery_key = req
@@ -272,44 +302,14 @@ impl Engine {
                             .unwrap_or_else(|| format!("out-{message_id}"));
                         self.await_echo(*message_id, delivery_key.clone());
                         self.gate.record_stage(&delivery_key, stage.clone());
-                        let _ = self.bus.send(Event::MessageSent {
-                            to: user_id.clone(),
-                            message_id: Some(*message_id),
-                        });
-                        self.webhook.emit_user(
-                            "message.sent",
-                            &user_id,
-                            Some(*message_id),
-                            serde_json::json!({
-                                "event": "message.sent",
-                                "account_id": self.account_id,
-                                "to": user_id,
-                                "message_id": message_id,
-                                "stage": stage,
-                            }),
-                        );
+                        self.fan_out_message_sent(&user_id, Some(*message_id), stage.clone());
                         SendResponse::Direct {
                             message_id: *message_id,
                             stage,
                         }
                     }
-                    SendOutcome::Uncertain => {
-                        let _ = self.bus.send(Event::MessageSent {
-                            to: user_id.clone(),
-                            message_id: None,
-                        });
-                        self.webhook.emit_user(
-                            "message.sent",
-                            &user_id,
-                            None,
-                            serde_json::json!({
-                                "event": "message.sent",
-                                "account_id": self.account_id,
-                                "to": user_id,
-                                "message_id": null,
-                                "stage": stage,
-                            }),
-                        );
+                    SendOutcome::Uncertain { .. } => {
+                        self.fan_out_message_sent(&user_id, None, stage.clone());
                         SendResponse::AcceptedUnconfirmed
                     }
                     SendOutcome::Failed(e) => {
@@ -323,11 +323,17 @@ impl Engine {
 
     /// Flush one contact's pending queue (auto-flush on inbound, `POST
     /// /api/v1/pull` later): oldest-first with spacing, gated by the same
-    /// per-contact lock.
+    /// per-contact lock. The gate enforces the reply limit per entry; the
+    /// batch is additionally capped at `opts.flush_budget` (a finite
+    /// default — never usize::MAX — so a huge backlog sends in passes).
+    /// Every flushed message fans out its own message.sent event, same
+    /// shape as direct sends.
     pub async fn flush_contact(self: &Arc<Self>, user_id: &str) -> FlushReport {
         let ctx = self.send_ctx();
+        let engine = self.clone();
         let mut sender = move |entry: PendingEntry| -> BoxFuture<'static, SendOutcome> {
             let ctx = ctx.clone();
+            let engine = engine.clone();
             Box::pin(async move {
                 let text = entry
                     .payload
@@ -343,14 +349,51 @@ impl Engine {
                 }
                 let token = ctx.contacts.get(&entry.to).and_then(|c| c.last_context_token);
                 let client_id = new_client_id();
-                ctx.send_text_with_pacing(&entry.to, &text, token.as_deref(), &client_id)
-                    .await
+                let outcome = ctx
+                    .send_text_with_pacing(&entry.to, &text, token.as_deref(), &client_id)
+                    .await;
+                // Per-message message.sent (stage matches what the gate
+                // will record: Pulled for flushed sends).
+                match &outcome {
+                    SendOutcome::Sent { message_id, .. } => {
+                        engine.fan_out_message_sent(&entry.to, Some(*message_id), DeliveryStage::Pulled { message_id: *message_id });
+                    }
+                    SendOutcome::Uncertain { .. } => {
+                        engine.fan_out_message_sent(&entry.to, None, DeliveryStage::AcceptedUnconfirmed);
+                    }
+                    SendOutcome::Failed(_) => {}
+                }
+                outcome
             })
         };
         let contact_lock = self.single_flight.lock_for(user_id);
         let _guard = contact_lock.lock().await;
         self.gate
-            .flush(user_id, usize::MAX, self.opts.send_spacing, &mut sender)
+            .flush(user_id, self.opts.flush_budget, self.opts.send_spacing, &mut sender)
             .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mutex_map_prunes_idle_contacts() {
+        let map = MutexMap::new();
+        let weak_old = {
+            let a1 = map.lock_for("u");
+            let a2 = map.lock_for("u");
+            assert!(Arc::ptr_eq(&a1, &a2), "live contact reuses the mutex");
+            Arc::downgrade(&a1)
+            // a1/a2 drop here: the entry's last waiter is gone.
+        };
+        assert!(weak_old.upgrade().is_none(), "mutex freed when the last waiter dropped");
+        let a3 = map.lock_for("u");
+        assert!(weak_old.upgrade().is_none(), "dead entry was replaced, not resurrected");
+        assert_eq!(map.inner.lock().unwrap().len(), 1, "no stale entries pinned");
+        assert_eq!(Arc::strong_count(&a3), 1, "fresh mutex owned only by the caller");
+        let a4 = map.lock_for("u");
+        assert!(Arc::ptr_eq(&a3, &a4), "live contact still reuses the mutex");
     }
 }
