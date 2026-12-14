@@ -68,6 +68,9 @@ pub struct AppState {
     /// How long the facade `getupdates` long poll holds when the journal is
     /// quiet, in milliseconds (§Task 6.2; tests shorten this).
     pub facade_hold_ms: std::sync::atomic::AtomicU64,
+    /// Stored acctweb real-name ticket (openclaw flow): set by
+    /// `POST /api/v1/qr/realname`, consumed by the next `qr/start`.
+    pub realname: Mutex<Option<crate::ilink::acctweb::TicketContext>>,
 }
 pub type SharedState = Arc<AppState>;
 
@@ -99,6 +102,7 @@ impl AppState {
             sse: sse::Hub::new(),
             apps: apps::AppStore::load(&data_dir),
             facade_hold_ms: std::sync::atomic::AtomicU64::new(25_000),
+            realname: Mutex::new(None),
         }
     }
 
@@ -180,6 +184,7 @@ pub fn router(state: SharedState) -> Router {
     let api = Router::new()
         .route("/status", get(status::status))
         .route("/qr/start", post(qr::start))
+        .route("/qr/realname", get(qr::realname_status).post(qr::realname_start))
         .route("/qr/status", get(qr::status))
         .route("/qr/verify", post(qr::verify))
         .route("/logout", post(qr::logout))

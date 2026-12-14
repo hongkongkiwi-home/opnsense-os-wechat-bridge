@@ -51,12 +51,71 @@ pub async fn start(State(state): State<SharedState>) -> Response {
     qr_start_core(&state).await
 }
 
+/// `POST /api/v1/qr/realname` — fetch an acctweb real-name ticket
+/// (openclaw fetchBotSpamTicket): returns the browser `auth_url` the
+/// operator must open plus the stored ticket metadata. The stored ticket
+/// upgrades the next `POST /api/v1/qr/start`.
+pub async fn realname_start(State(state): State<SharedState>) -> Response {
+    match crate::ilink::acctweb::get_auth_url(&*state.transport, unix_now()).await {
+        Ok(ctx) => {
+            let body = json!({
+                "ok": true,
+                "bot_spam_ticket": ctx.bot_spam_ticket,
+                "auth_url": ctx.auth_url,
+                "expire_time": ctx.expire_time,
+                "auth_wait_s": crate::ilink::acctweb::AUTH_WAIT_SECS,
+                "next": "open auth_url in a browser, then GET /api/v1/qr/realname to poll, then POST /api/v1/qr/start",
+            });
+            *lock_or_recover(&state.realname) = Some(ctx);
+            Json(body).into_response()
+        }
+        Err(e) => err_resp(StatusCode::BAD_GATEWAY, e),
+    }
+}
+
+/// `GET /api/v1/qr/realname` — poll `query_auth_result` for the stored
+/// ticket (openclaw queryBotSpamAuthResult). `passed` means the next
+/// `qr/start` may proceed with the ticket.
+pub async fn realname_status(State(state): State<SharedState>) -> Response {
+    let ticket = lock_or_recover(&state.realname)
+        .as_ref()
+        .map(|t| t.bot_spam_ticket.clone());
+    let Some(ticket) = ticket else {
+        return err_resp(
+            StatusCode::NOT_FOUND,
+            "no realname ticket; POST /api/v1/qr/realname first",
+        );
+    };
+    match crate::ilink::acctweb::query_auth_result(&*state.transport, &ticket).await {
+        Ok(status) => Json(json!({
+            "ok": true,
+            "auth_status": status.as_str(),
+            "bot_spam_ticket": ticket,
+        }))
+        .into_response(),
+        Err(e) => err_resp(StatusCode::BAD_GATEWAY, e),
+    }
+}
+
 /// QR start core (shared with the MCP `qr_login_start` tool).
 pub(crate) async fn qr_start_core(state: &SharedState) -> Response {
-    let login = match QrLogin::start(&*state.transport, &state.cfg.ilink_base_url).await {
+    // A stored real-name ticket (from `POST /api/v1/qr/realname`) upgrades
+    // the start to the POST variant and is consumed on use (openclaw
+    // consumes it once the QR fetch succeeds).
+    let ticket = lock_or_recover(&state.realname)
+        .as_ref()
+        .map(|t| t.bot_spam_ticket.clone());
+    let login = match match ticket.as_deref() {
+        Some(t) => QrLogin::start_with_ticket(&*state.transport, &state.cfg.ilink_base_url, Some(t))
+            .await,
+        None => QrLogin::start(&*state.transport, &state.cfg.ilink_base_url).await,
+    } {
         Ok(l) => l,
         Err(e) => return err_resp(StatusCode::BAD_GATEWAY, e),
     };
+    if ticket.is_some() {
+        lock_or_recover(&state.realname).take();
+    }
     let svg = match render_qr_svg(&login.qr_url) {
         Ok(svg) => svg,
         Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
@@ -321,6 +380,52 @@ mod tests {
     async fn bearer_get(client: &TestClient, path: &str) -> (u16, serde_json::Value) {
         let r = client.get(path, Some(TEST_TOKEN)).await;
         (r.status, r.json())
+    }
+    #[tokio::test]
+    async fn realname_flow_ticket_then_status_then_start_consumes_it() {
+        let (state, dir, fake) = test_state_with(
+            "",
+            Arc::new(FakeTransport::new_looping(vec![
+                // get_auth_url → ticket.
+                json_resp(&json!({
+                    "bot_spam_ticket": "c".repeat(32),
+                    "auth_url": "https://weixin110.qq.com/security/verify?x=1",
+                    "expire_time": 9999999999u64,
+                })),
+                // query_auth_result → pending.
+                json_resp(&json!({"auth_status": 0})),
+                // get_bot_qrcode (POST, ticket) → qr.
+                json_resp(&json!({"ret":0,"qrcode":"lid-rn","qrcode_img_content":"https://liteapp.weixin.qq.com/q/lid-rn"})),
+            ])),
+        );
+        let addr = spawn_app(state.clone()).await;
+        let client = TestClient::new(addr);
+        // 404 before any ticket exists.
+        let (status, _) = bearer_get(&client, "/api/v1/qr/realname").await;
+        assert_eq!(status, 404);
+        // Start: fetches + stores the ticket.
+        let r = client.post_empty("/api/v1/qr/realname", Some(TEST_TOKEN)).await;
+        assert_eq!(r.status, 200, "{}", r.body.len());
+        let b = r.json();
+        assert_eq!(b["ok"], true);
+        assert_eq!(b["auth_url"], "https://weixin110.qq.com/security/verify?x=1");
+        assert_eq!(b["bot_spam_ticket"], "c".repeat(32));
+        // Status: pending.
+        let (status, b) = bearer_get(&client, "/api/v1/qr/realname").await;
+        assert_eq!(status, 200);
+        assert_eq!(b["auth_status"], "pending");
+        // qr/start consumes the ticket (POST variant upstream).
+        let r = client.post_empty("/api/v1/qr/start", Some(TEST_TOKEN)).await;
+        assert_eq!(r.status, 200, "{}", r.body.len());
+        assert_eq!(r.json()["login_id"], "lid-rn");
+        // The upstream request carried the ticket in the POST body.
+        let req = fake.request(2);
+        assert_eq!(req.method, "POST");
+        assert_eq!(req.body_json()["bot_spam_ticket"], "c".repeat(32));
+        // Consumed: status 404s again.
+        let (status, _) = bearer_get(&client, "/api/v1/qr/realname").await;
+        assert_eq!(status, 404);
+        std::fs::remove_dir_all(dir).ok();
     }
 
     #[tokio::test]

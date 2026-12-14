@@ -106,13 +106,43 @@ pub struct QrLogin {
 impl QrLogin {
     /// `GET ilink/bot/get_bot_qrcode?bot_type=3` (hermes/muse style).
     pub async fn start(t: &dyn Transport, base_url: &str) -> Result<Self, IlinkError> {
+        Self::start_with_ticket(t, base_url, None).await
+    }
+
+    /// QR start with an optional acctweb real-name ticket (openclaw
+    /// login-qr.ts:174-189): when a ticket is present the upstream call
+    /// switches to the POST variant carrying
+    /// `{local_token_list: [], bot_spam_ticket}` — the GET variant has no
+    /// way to pass it.
+    pub async fn start_with_ticket(
+        t: &dyn Transport,
+        base_url: &str,
+        ticket: Option<&str>,
+    ) -> Result<Self, IlinkError> {
         let headers = IlinkHeaders {
             base_url: base_url.to_string(),
             token: None,
             channel_version: crate::net::headers::CHANNEL_VERSION.to_string(),
         };
-        let req = build_get(&headers, "/ilink/bot/get_bot_qrcode", Some("bot_type=3"));
-        let resp = super::send(t, req, QR_POLL_TIMEOUT).await?;
+        let resp = match ticket {
+            Some(ticket) => {
+                let body = serde_json::json!({
+                    "local_token_list": [],
+                    "bot_spam_ticket": ticket,
+                });
+                let req = crate::net::headers::build_with_body(
+                    &headers,
+                    "/ilink/bot/get_bot_qrcode",
+                    Some("bot_type=3"),
+                    &body,
+                );
+                super::send(t, req, QR_POLL_TIMEOUT).await?
+            }
+            None => {
+                let req = build_get(&headers, "/ilink/bot/get_bot_qrcode", Some("bot_type=3"));
+                super::send(t, req, QR_POLL_TIMEOUT).await?
+            }
+        };
         let body: QrStartResp = serde_json::from_slice(&resp.body)?;
         Ok(Self {
             base_url: base_url.to_string(),
@@ -326,6 +356,22 @@ mod tests {
     }
 
     const BASE: &str = "https://ilinkai.weixin.qq.com";
+
+    #[test]
+    fn start_with_ticket_uses_the_post_variant() {
+        let t = FakeTransport::new(vec![json_resp(
+            &serde_json::json!({"ret":0,"qrcode":"qr-tok-2","qrcode_img_content":"https://liteapp.weixin.qq.com/q/qr-tok-2"}),
+        )]);
+        let ticket = "a".repeat(32);
+        let login = block_on(QrLogin::start_with_ticket(&t, BASE, Some(&ticket))).unwrap();
+        assert_eq!(login.login_id, "qr-tok-2");
+        let req = t.last_request();
+        assert_eq!(req.method, "POST");
+        assert!(req.url.ends_with("/ilink/bot/get_bot_qrcode?bot_type=3"));
+        let body = req.body_json();
+        assert_eq!(body["bot_spam_ticket"], serde_json::json!(ticket));
+        assert_eq!(body["local_token_list"], serde_json::json!([]));
+    }
 
     #[test]
     fn start_uses_get_bot_qrcode_bot_type_3() {

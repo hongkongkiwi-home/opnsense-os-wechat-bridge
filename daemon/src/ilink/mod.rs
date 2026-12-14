@@ -2,6 +2,7 @@
 //! media AES/CDN. Transport is injected (`net::client::Transport`) so every
 //! unit test runs against a scripted fake server without TLS.
 
+pub mod acctweb;
 pub mod errors;
 pub mod login;
 pub mod media;
