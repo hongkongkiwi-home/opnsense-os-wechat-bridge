@@ -28,6 +28,9 @@ const injectStyles = () => {
         .wx-w-meta-label { font-size: 10.5px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em; opacity: 0.65; }
         .wx-w-meta-val { font-size: 12px; font-weight: 600; line-height: 1.35; overflow-wrap: anywhere; word-break: normal; }
         .wx-w-hint { font-size: 11px; opacity: 0.75; line-height: 1.4; }
+        .wx-w-alert { display: flex; align-items: flex-start; gap: 6px; padding: 7px 9px; border-radius: 6px; background: rgba(239, 68, 68, 0.12); border: 1px solid rgba(239, 68, 68, 0.35); color: #ef4444; font-size: 11.5px; font-weight: 600; line-height: 1.4; overflow-wrap: anywhere; }
+        .wx-w-alert .wx-w-alert-body { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+        .wx-w-alert .wx-w-alert-hint { font-weight: 500; opacity: 0.85; }
         .wx-w-empty { text-align: center; padding: 14px 10px; opacity: 0.75; font-size: 12.5px; }
     `;
     document.head.appendChild(style);
@@ -86,11 +89,18 @@ export default class WechatBridge extends BaseTableWidget {
 
         const t = this.translations || {};
         const loggedIn = !!data.logged_in;
+        const lastError = data.last_error || null;
+        const expired = !!(lastError && /session expired/i.test(lastError));
         const pollAge = data.last_poll_at != null ? Math.max(0, Date.now() / 1000 - data.last_poll_at) : null;
         let cls = 'err';
         let text = t.not_linked || 'Not linked';
         let dot = 'wx-w-dot err glow';
-        if (loggedIn && pollAge != null && pollAge <= 120) {
+        if (expired) {
+            // Session alert (daemon session_expired): the bot needs a re-link.
+            cls = 'err';
+            text = t.session_expired || 'Session expired';
+            dot = 'wx-w-dot err glow';
+        } else if (loggedIn && pollAge != null && pollAge <= 120) {
             cls = 'ok';
             text = t.connected || 'Connected';
             dot = 'wx-w-dot glow';
@@ -116,6 +126,14 @@ export default class WechatBridge extends BaseTableWidget {
                 <span class="wx-w-pill ${cls}"><span class="${dot}"></span>${esc(text)}</span>
                 <span class="wx-w-pill muted">v${esc(data.version || '?')}</span>
             </div>
+            ${lastError ? `
+            <div class="wx-w-alert" role="alert">
+                <span aria-hidden="true">!</span>
+                <span class="wx-w-alert-body">
+                    <span>${esc(lastError)}</span>
+                    ${expired ? `<span class="wx-w-alert-hint">${esc(t.rescan_now || 'Re-link via Services → WeChat Bridge → QR login.')}</span>` : ''}
+                </span>
+            </div>` : ''}
             <div class="wx-w-meta">
                 ${meta(t.account || 'Account', esc(data.account_id || '—'))}
                 ${meta(t.contacts || 'Contacts', esc(data.contacts != null ? data.contacts : '—'))}

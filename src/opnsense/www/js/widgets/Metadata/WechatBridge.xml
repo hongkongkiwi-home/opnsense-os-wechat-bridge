@@ -17,6 +17,8 @@
             <contacts>Contacts</contacts>
             <pending>Pending</pending>
             <session>Session</session>
+            <session_expired>Session expired</session_expired>
+            <rescan_now>Re-link via Services → WeChat Bridge → QR login.</rescan_now>
             <rescan_hint>Session is aging — re-link via Services → WeChat Bridge if sends start failing.</rescan_hint>
         </translations>
     </wechatbridge>
