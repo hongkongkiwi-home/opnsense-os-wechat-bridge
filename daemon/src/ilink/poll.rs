@@ -243,15 +243,22 @@ impl Poller {
             let mut batch: Vec<Message> = Vec::new();
             let mut echoes: Vec<u64> = Vec::new();
             for m in resp.msgs.unwrap_or_default() {
+                let Some(id) = m.message_id else {
+                    log::warn!(
+                        "getupdates message without message_id (seq {:?}); skipped",
+                        m.seq
+                    );
+                    continue;
+                };
                 if m.is_user_message() {
-                    if self.dedupe.check_and_record(m.message_id.0) {
+                    if self.dedupe.check_and_record(id.0) {
                         batch.push(m);
                     }
                 } else if m.message_type == Some(message_type::BOT) {
                     // Bot echo (type 2): delivery-confirmation feed only,
                     // never fanned out inbound.
-                    if self.dedupe.check_and_record(m.message_id.0) {
-                        echoes.push(m.message_id.0);
+                    if self.dedupe.check_and_record(id.0) {
+                        echoes.push(id.0);
                     }
                 }
             }
@@ -406,7 +413,7 @@ mod tests {
 
         let ev = next_event(&mut rx).await;
         match ev {
-            PollEvent::Messages(m) => assert_eq!(m[0].message_id.0, 101),
+            PollEvent::Messages(m) => assert_eq!(m[0].message_id.unwrap().0, 101),
             other => panic!("want messages, got {other:?}"),
         }
         // Let the loop advance past the echo rounds before asserting.
@@ -459,12 +466,12 @@ mod tests {
             json_resp(&serde_json::json!({"ret":0,"get_updates_buf":"b3"})),
         ]);
         match next_event(&mut rx).await {
-            PollEvent::Messages(m) => assert_eq!(m[0].message_id.0, 101),
+            PollEvent::Messages(m) => assert_eq!(m[0].message_id.unwrap().0, 101),
             other => panic!("want messages, got {other:?}"),
         }
         // The only following event is message 102 — 101 was replayed & dropped.
         match next_event(&mut rx).await {
-            PollEvent::Messages(m) => assert_eq!(m[0].message_id.0, 102),
+            PollEvent::Messages(m) => assert_eq!(m[0].message_id.unwrap().0, 102),
             other => panic!("want messages, got {other:?}"),
         }
         assert!(rx.try_recv().is_err(), "no further fan-out expected");
@@ -481,7 +488,7 @@ mod tests {
         match next_event(&mut rx).await {
             PollEvent::Messages(m) => {
                 assert_eq!(m.len(), 1);
-                assert_eq!(m[0].message_id.0, 202);
+                assert_eq!(m[0].message_id.unwrap().0, 202);
             }
             other => panic!("want messages, got {other:?}"),
         }
@@ -644,7 +651,7 @@ mod tests {
         }
         tokio::spawn(poller.run());
         match next_event(&mut rx).await {
-            PollEvent::Messages(m) => assert_eq!(m[0].message_id.0, 101),
+            PollEvent::Messages(m) => assert_eq!(m[0].message_id.unwrap().0, 101),
             other => panic!("want messages despite persist failure, got {other:?}"),
         }
         #[cfg(unix)]
@@ -652,6 +659,29 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         }
+        shutdown_tx.send(true).unwrap();
+    }
+
+    #[tokio::test]
+    async fn malformed_message_skipped_others_fan_out() {
+        // One malformed entry in msgs[] must not fail the whole round (the
+        // parse used to fail → ladder → same buf resent forever).
+        let (_dir, shutdown_tx, mut rx, _t) = start("malformed", vec![
+            json_resp(&serde_json::json!({"ret":0,"get_updates_buf":"b1","msgs":[
+                user_msg(301),
+                {"seq": 9, "item_list": [{"type": "not-a-number"}]},
+                user_msg(302)
+            ]})),
+            json_resp(&serde_json::json!({"ret":0,"get_updates_buf":"b1"})),
+        ]);
+        match next_event(&mut rx).await {
+            PollEvent::Messages(m) => {
+                let ids: Vec<u64> = m.iter().map(|m| m.message_id.unwrap().0).collect();
+                assert_eq!(ids, vec![301, 302], "good messages delivered, bad skipped");
+            }
+            other => panic!("want messages, got {other:?}"),
+        }
+        assert!(rx.try_recv().is_err(), "no echoes expected");
         shutdown_tx.send(true).unwrap();
     }
 

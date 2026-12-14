@@ -126,7 +126,12 @@ pub struct UpdatesReq {
 
 /// Response of `POST ilink/bot/getupdates`. The error field varies by server
 /// deployment: check `ret`, `errcode` and `code` (muse sees `code`).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+///
+/// One malformed entry in `msgs` must not poison the whole round: entries
+/// are parsed individually and unparsable ones are skipped with a warning
+/// (a strict parse would fail every round on the same buf and livelock the
+/// poller).
+#[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub struct UpdatesResp {
     #[serde(default)]
@@ -149,15 +154,70 @@ pub struct UpdatesResp {
     pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
+impl<'de> Deserialize<'de> for UpdatesResp {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "snake_case")]
+        struct Raw {
+            #[serde(default)]
+            ret: Option<i64>,
+            #[serde(default)]
+            errcode: Option<i64>,
+            #[serde(default)]
+            code: Option<i64>,
+            #[serde(default)]
+            errmsg: Option<String>,
+            #[serde(default)]
+            msgs: Option<Vec<serde_json::Value>>,
+            #[serde(default)]
+            get_updates_buf: Option<String>,
+            #[serde(default)]
+            longpolling_timeout_ms: Option<u64>,
+            #[serde(flatten)]
+            extra: serde_json::Map<String, serde_json::Value>,
+        }
+        let raw = Raw::deserialize(deserializer)?;
+        let msgs = raw.msgs.map(|list| {
+            list.into_iter()
+                .filter_map(|v| match serde_json::from_value::<Message>(v.clone()) {
+                    Ok(m) => Some(m),
+                    Err(e) => {
+                        log::warn!(
+                            "skipping malformed getupdates message (seq {:?}, message_id {:?}): {e}",
+                            v.get("seq").and_then(serde_json::Value::as_u64),
+                            v.get("message_id").unwrap_or(&serde_json::Value::Null),
+                        );
+                        None
+                    }
+                })
+                .collect::<Vec<_>>()
+        });
+        Ok(Self {
+            ret: raw.ret,
+            errcode: raw.errcode,
+            code: raw.code,
+            errmsg: raw.errmsg,
+            msgs,
+            get_updates_buf: raw.get_updates_buf,
+            longpolling_timeout_ms: raw.longpolling_timeout_ms,
+            extra: raw.extra,
+        })
+    }
+}
+
 /// One upstream message. `context_token` sits at message top level and is
 /// echoed verbatim outbound; it is omitted (never null) when absent.
+/// `message_id` / `from_user_id` are tolerated absent (the poller skips
+/// id-less messages with a warning instead of failing the batch).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub struct Message {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seq: Option<u64>,
-    pub message_id: MessageId,
-    pub from_user_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<MessageId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_user_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub to_user_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -228,7 +288,9 @@ pub mod typing_status {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub struct Item {
-    #[serde(rename = "type")]
+    /// 0 = unspecified (absence tolerated on inbound); outbound always sets
+    /// the item_type constant.
+    #[serde(rename = "type", default)]
     pub r#type: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text_item: Option<TextItem>,
@@ -333,9 +395,43 @@ pub struct FileItem {
     pub file_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub md5: Option<String>,
-    /// Plaintext size as a STRING on the wire (upstream quirk).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Plaintext size as a STRING on the wire (upstream quirk); numbers are
+    /// tolerated and stringified — one canonical type in code.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "len_as_string"
+    )]
     pub len: Option<String>,
+}
+
+/// `file_item.len`: string on the wire, numbers accepted (stringified).
+fn len_as_string<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<String>, D::Error> {
+    struct V;
+    impl serde::de::Visitor<'_> for V {
+        type Value = Option<String>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("string or number length")
+        }
+        fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Option<String>, E> {
+            Ok(Some(v.to_string()))
+        }
+        fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Option<String>, E> {
+            Ok(Some(v.to_string()))
+        }
+        fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Option<String>, E> {
+            Ok(Some(v.to_string()))
+        }
+        fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<Option<String>, E> {
+            Ok(Some(v.to_string()))
+        }
+        fn visit_unit<E: serde::de::Error>(self) -> Result<Option<String>, E> {
+            Ok(None)
+        }
+    }
+    d.deserialize_any(V)
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
@@ -542,10 +638,10 @@ mod tests {
         let msgs = resp.msgs.as_ref().unwrap();
         assert_eq!(msgs.len(), 2);
         // message_id > i64::MAX arrives as a number and parses exactly.
-        assert_eq!(msgs[0].message_id.0, 18_446_744_073_709_551_000);
+        assert_eq!(msgs[0].message_id.unwrap().0, 18_446_744_073_709_551_000);
         assert!(msgs[0].is_user_message());
         // message_id arrives as a decimal string and parses losslessly.
-        assert_eq!(msgs[1].message_id.0, 18_446_744_073_709_551_001);
+        assert_eq!(msgs[1].message_id.unwrap().0, 18_446_744_073_709_551_001);
         assert_eq!(msgs[1].message_type, Some(message_type::BOT));
         // Cursor + suggested timeout survive the round trip.
         assert_eq!(resp.get_updates_buf.as_deref(), Some("cursor-two"));
@@ -570,6 +666,52 @@ mod tests {
         // And the preserved fields round-trip back out.
         let out = serde_json::to_value(m).unwrap();
         assert_eq!(out.get("future_field"), Some(&serde_json::json!(123)));
+    }
+
+    #[test]
+    fn malformed_message_is_skipped_and_good_ones_parse() {
+        // One bad entry (item type is a string, not a number) must not
+        // poison the whole batch: the poller would otherwise livelock
+        // resending the same buf forever.
+        let raw = r#"{"ret":0,"get_updates_buf":"b","msgs":[
+            {"message_id":1,"from_user_id":"a","message_type":1},
+            {"message_id":2,"from_user_id":"b","message_type":1,
+             "item_list":[{"type":"text"}]},
+            {"message_id":3,"from_user_id":"c","message_type":1}
+        ]}"#;
+        let resp: UpdatesResp = serde_json::from_str(raw).unwrap();
+        let msgs = resp.msgs.as_ref().unwrap();
+        assert_eq!(msgs.len(), 2, "malformed entry skipped, good ones kept");
+        assert_eq!(msgs[0].message_id.unwrap().0, 1);
+        assert_eq!(msgs[1].message_id.unwrap().0, 3);
+        // Tolerated absences: no message_id / from_user_id still parses
+        // (the poller skips id-less messages with a warning).
+        let sparse: UpdatesResp = serde_json::from_str(
+            r#"{"ret":0,"msgs":[{"seq":7,"message_type":1}]}"#,
+        )
+        .unwrap();
+        let m = &sparse.msgs.as_ref().unwrap()[0];
+        assert_eq!(m.message_id, None);
+        assert_eq!(m.from_user_id, None);
+        assert_eq!(m.seq, Some(7));
+    }
+
+    #[test]
+    fn file_item_len_accepts_number_and_string() {
+        let as_string: FileItem =
+            serde_json::from_value(serde_json::json!({"len": "1234"})).unwrap();
+        assert_eq!(as_string.len.as_deref(), Some("1234"));
+        // Numbers are tolerated and stringified (canonical type: String).
+        let as_number: FileItem =
+            serde_json::from_value(serde_json::json!({"len": 2048})).unwrap();
+        assert_eq!(as_number.len.as_deref(), Some("2048"));
+        let absent: FileItem = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert_eq!(absent.len, None);
+        // Serialize keeps the canonical string form.
+        assert_eq!(
+            serde_json::to_value(&as_number).unwrap()["len"],
+            serde_json::json!("2048")
+        );
     }
 
     #[test]
