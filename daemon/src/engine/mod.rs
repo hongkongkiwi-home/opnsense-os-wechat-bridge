@@ -1426,7 +1426,7 @@ mod tests {
             .handle_poll_event(PollEvent::Messages(vec![original]))
             .await;
         // Quote of it: id-only ref_msg shape (hermes adapter.py:608).
-        let mut raw = serde_json::json!({
+        let raw = serde_json::json!({
             "seq": 1002,
             "message_id": 1002,
             "from_user_id": "u@im.wechat",
