@@ -1,8 +1,9 @@
 //! getupdates long-poll loop (§getupdates). One poller = one cursor.
-//! Cursor is persisted only on change; the server-suggested
-//! `longpolling_timeout_ms` is adopted for the next request timeout; the
-//! retry ladder is failure → 2 s, 3 consecutive failures → 30 s; `-14`
-//! pauses the poller and emits `session.expired`.
+//! Cursor is persisted only on change (fan-out goes first, hermes rule); the
+//! server-suggested `longpolling_timeout_ms` is adopted for the next request
+//! timeout; the retry ladder is failure → 2 s, 3 consecutive failures → 30 s
+//! then the streak resets (2 s, 2 s, 30 s, 2 s, …); `-14` pauses the poller
+//! and emits `session.expired`.
 
 use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
@@ -11,7 +12,7 @@ use std::time::Duration;
 use tokio::sync::{mpsc, watch};
 
 use crate::ilink::errors::{classify_fields, IlinkError};
-use crate::ilink::types::{BaseInfo, Message, UpdatesReq, UpdatesResp};
+use crate::ilink::types::{message_type, BaseInfo, Message, UpdatesReq, UpdatesResp};
 use crate::net::client::Transport;
 use crate::net::headers::{build_with_body, IlinkHeaders};
 use crate::store::cursor::CursorStore;
@@ -32,6 +33,9 @@ pub const MAX_CONSECUTIVE_FAILURES: u32 = 3;
 pub enum PollEvent {
     /// Deduplicated user messages (message_type 1) in server order.
     Messages(Vec<Message>),
+    /// Deduplicated bot-echo (message_type 2) message_ids from the round:
+    /// the delivery-confirmation feed for Phase 2. Never fanned out inbound.
+    Echoes(Vec<u64>),
     /// `-14`: the session is gone; the engine emits `session.expired` and
     /// the poller pauses (stale_retry) or stops (restart on re-login).
     SessionExpired,
@@ -154,7 +158,9 @@ impl Poller {
         }
     }
 
-    /// The main loop. Returns when shutdown fires or the session expired
+    /// The main loop. Returns when shutdown fires (including mid-poll: the
+    /// in-flight request is cancelled — connect + handshake + body read are
+    /// otherwise bounded only by the client timeout) or the session expired
     /// with stale_retry == 0 (restart happens on re-login).
     pub async fn run(mut self) {
         let mut consecutive_failures: u32 = 0;
@@ -163,7 +169,13 @@ impl Poller {
                 return;
             }
             let sent_buf = self.cursor.get();
-            let outcome = self.poll_once().await;
+            let mut shutdown_rx = self.shutdown.clone();
+            let outcome = tokio::select! {
+                // A shutdown must cancel an in-flight poll, not wait out the
+                // (up to ~37 s) client timeout.
+                _ = shutdown_rx.changed() => return,
+                outcome = self.poll_once() => outcome,
+            };
             let resp = match outcome {
                 Ok(resp) => resp,
                 Err(IlinkError::Timeout) => {
@@ -222,42 +234,71 @@ impl Poller {
             if let Some(ms) = resp.longpolling_timeout_ms.filter(|ms| *ms > 0) {
                 self.longpoll_ms = ms;
             }
-            // Cursor rule: persist only when it differs from what we sent
-            // (an empty long poll echoes the same buf).
-            if let Some(new_buf) = resp.get_updates_buf.as_deref().filter(|b| *b != sent_buf) {
+            // Fan out FIRST (hermes: dispatch before persisting the cursor —
+            // "must not leave the advanced cursor on disk with this batch
+            // undelivered"). Fan-out and persist are synchronous, so a crash
+            // between them cannot strike mid-pair; if the persist fails or
+            // the process dies before it, the next poll replays the batch
+            // and the dedupe set drops already-delivered ids.
+            let mut batch: Vec<Message> = Vec::new();
+            let mut echoes: Vec<u64> = Vec::new();
+            for m in resp.msgs.unwrap_or_default() {
+                if m.is_user_message() {
+                    if self.dedupe.check_and_record(m.message_id.0) {
+                        batch.push(m);
+                    }
+                } else if m.message_type == Some(message_type::BOT) {
+                    // Bot echo (type 2): delivery-confirmation feed only,
+                    // never fanned out inbound.
+                    if self.dedupe.check_and_record(m.message_id.0) {
+                        echoes.push(m.message_id.0);
+                    }
+                }
+            }
+            let delivered = !batch.is_empty() || !echoes.is_empty();
+            if !batch.is_empty() {
+                let _ = self.events.send(PollEvent::Messages(batch));
+            }
+            if !echoes.is_empty() {
+                let _ = self.events.send(PollEvent::Echoes(echoes));
+            }
+            // Cursor rule: persist only when it is non-empty AND differs from
+            // what we sent (an empty long poll echoes the same buf; an
+            // explicit "" must never wipe the cursor — muse `or buf`,
+            // hermes truthiness guard).
+            if let Some(new_buf) = resp
+                .get_updates_buf
+                .as_deref()
+                .filter(|b| !b.is_empty() && *b != sent_buf)
+            {
                 match self.cursor.update_if_changed(new_buf) {
                     Ok(true) => log::debug!("cursor advanced"),
                     Ok(false) => {}
                     Err(e) => log::error!("cursor persist failed: {e}"),
                 }
             }
-            // Fan out user messages (message_type 1) after dedupe; bot echoes
-            // (type 2) are never fanned out inbound.
-            let batch: Vec<Message> = resp
-                .msgs
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|m| m.is_user_message())
-                .filter(|m| self.dedupe.check_and_record(m.message_id.0))
-                .collect();
-            if !batch.is_empty() {
-                let _ = self.events.send(PollEvent::Messages(batch));
-            } else if !self.sleep_or_shutdown(self.empty_round_delay).await {
+            if !delivered && !self.sleep_or_shutdown(self.empty_round_delay).await {
                 return;
             }
         }
     }
 
     /// Failure ladder: sleep retry_delay; every 3rd consecutive failure
-    /// sleeps backoff_delay. Returns false when shutdown fired.
+    /// sleeps backoff_delay AND resets the streak (hermes: 2 s, 2 s, 30 s,
+    /// 2 s, 2 s, 30 s, …). Returns false when shutdown fired.
     async fn ladder(&self, consecutive_failures: &mut u32) -> bool {
         *consecutive_failures += 1;
-        let delay = if *consecutive_failures >= MAX_CONSECUTIVE_FAILURES {
+        let full_streak = *consecutive_failures >= MAX_CONSECUTIVE_FAILURES;
+        let delay = if full_streak {
             self.backoff_delay
         } else {
             self.retry_delay
         };
-        self.sleep_or_shutdown(delay).await
+        let awake = self.sleep_or_shutdown(delay).await;
+        if full_streak {
+            *consecutive_failures = 0;
+        }
+        awake
     }
 }
 
@@ -356,7 +397,10 @@ mod tests {
             json_resp(&serde_json::json!({"ret":0,"get_updates_buf":"","msgs":[]})),
             // R2: real batch with a new cursor → persisted.
             json_resp(&serde_json::json!({"ret":0,"get_updates_buf":"buf-two","msgs":[user_msg(101)]})),
-            // R3+: empty poll echoing buf-two → stays buf-two (looping tail).
+            // R3: server echoes an explicit "" (not the sent buf) — must NOT
+            // wipe the persisted cursor (muse `or buf` guard).
+            json_resp(&serde_json::json!({"ret":0,"get_updates_buf":"","msgs":[]})),
+            // R4+: empty poll echoing buf-two → stays buf-two (looping tail).
             json_resp(&serde_json::json!({"ret":0,"get_updates_buf":"buf-two","msgs":[]})),
         ]);
 
@@ -365,7 +409,7 @@ mod tests {
             PollEvent::Messages(m) => assert_eq!(m[0].message_id.0, 101),
             other => panic!("want messages, got {other:?}"),
         }
-        // Let the loop advance past the echo round before asserting.
+        // Let the loop advance past the echo rounds before asserting.
         tokio::time::sleep(Duration::from_millis(40)).await;
 
         // R1 carried the initial empty buf, R2 also (cursor not yet updated),
@@ -373,7 +417,8 @@ mod tests {
         assert_eq!(t.request(0).body_json()["get_updates_buf"], serde_json::json!(""));
         assert_eq!(t.request(1).body_json()["get_updates_buf"], serde_json::json!(""));
         assert_eq!(t.request(2).body_json()["get_updates_buf"], serde_json::json!("buf-two"));
-        // Cursor file holds buf-two, written once (echo rounds don't rewrite).
+        // Cursor file holds buf-two, written once (echo rounds — including
+        // the explicit "" echo — never rewrite).
         let path = crate::store::cursor::cursor_path(&dir);
         let first = std::fs::read(&path).unwrap();
         tokio::time::sleep(Duration::from_millis(40)).await;
@@ -381,6 +426,8 @@ mod tests {
         assert_eq!(first, second);
         let state: serde_json::Value = serde_json::from_slice(&first).unwrap();
         assert_eq!(state["get_updates_buf"], serde_json::json!("buf-two"));
+        // And the empty-echo round really happened after the persist.
+        assert_eq!(t.request(3).body_json()["get_updates_buf"], serde_json::json!("buf-two"));
 
         shutdown_tx.send(true).unwrap();
     }
@@ -430,6 +477,7 @@ mod tests {
             json_resp(&serde_json::json!({"ret":0,"get_updates_buf":"b1","msgs":[bot_msg(201), user_msg(202)]})),
             json_resp(&serde_json::json!({"ret":0,"get_updates_buf":"b1"})),
         ]);
+        // Inbound fan-out carries ONLY the type-1 message.
         match next_event(&mut rx).await {
             PollEvent::Messages(m) => {
                 assert_eq!(m.len(), 1);
@@ -437,22 +485,42 @@ mod tests {
             }
             other => panic!("want messages, got {other:?}"),
         }
+        // Bot echoes (type 2) ride their own event as bare message_ids.
+        match next_event(&mut rx).await {
+            PollEvent::Echoes(ids) => assert_eq!(ids, vec![201]),
+            other => panic!("want echoes, got {other:?}"),
+        }
+        assert!(rx.try_recv().is_err(), "nothing else expected");
         shutdown_tx.send(true).unwrap();
     }
 
     #[tokio::test]
     async fn backoff_ladder_times_are_applied() {
-        let started = std::time::Instant::now();
-        let (_dir, shutdown_tx, _rx, _t) = start("ladder", vec![
+        let (_dir, shutdown_tx, _rx, t) = start("ladder", vec![
             Scripted::Timeout,
             Scripted::Timeout,
-            // 3rd consecutive failure → backoff delay, then success.
+            // 3rd consecutive failure → full backoff (60 ms) + streak reset.
+            Scripted::Timeout,
+            // 4th failure starts a FRESH streak → short retry (20 ms), not
+            // another backoff (hermes pattern 2 s, 2 s, 30 s, 2 s, …).
             Scripted::Timeout,
             json_resp(&serde_json::json!({"ret":0,"get_updates_buf":"b","msgs":[]})),
         ]);
-        // 2 retries (20 ms) + backoff (60 ms) must all have been slept.
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        assert!(started.elapsed() >= Duration::from_millis(100));
+        until_requests(&t, 5).await;
+        // Gaps between consecutive requests are the ladder sleeps (+ noise).
+        let gap = |a: usize, b: usize| t.request(b).sent_at - t.request(a).sent_at;
+        assert!(gap(0, 1) >= Duration::from_millis(15), "1st failure → retry");
+        assert!(gap(1, 2) >= Duration::from_millis(15), "2nd failure → retry");
+        assert!(
+            gap(2, 3) >= Duration::from_millis(55),
+            "3rd failure → 60 ms backoff, got {:#?}",
+            gap(2, 3)
+        );
+        assert!(
+            gap(3, 4) < Duration::from_millis(45),
+            "streak must reset after a full backoff (4th gap ≈ retry, got {:#?})",
+            gap(3, 4)
+        );
         shutdown_tx.send(true).unwrap();
     }
 
@@ -509,13 +577,82 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn shutdown_stops_the_loop_between_polls() {
-        let (_dir, shutdown_tx, mut rx, _t) = start("shutdown", vec![
-            json_resp(&serde_json::json!({"ret":0,"get_updates_buf":"","msgs":[]})),
-        ]);
+    async fn shutdown_cancels_an_in_flight_poll() {
+        // The scripted request never resolves: the poller is parked inside
+        // poll_once when the shutdown fires. run() must still exit promptly
+        // (select! on the shutdown watcher), not wait out the client timeout.
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let dir = tempdir("shutdown-hang");
+        let cursor = Arc::new(CursorStore::load(&dir).unwrap());
+        let t = Arc::new(FakeTransport::new(vec![Scripted::Hang]));
+        let mut poller = Poller::new(
+            t.clone(),
+            IlinkHeaders {
+                base_url: BASE.into(),
+                token: Some("tok".into()),
+                channel_version: crate::net::headers::CHANNEL_VERSION.into(),
+            },
+            cursor,
+            tx,
+            shutdown_rx,
+            Duration::ZERO,
+        );
+        poller.empty_round_delay = Duration::from_millis(5);
+        let handle = tokio::spawn(poller.run());
+        until_requests(&t, 1).await;
         shutdown_tx.send(true).unwrap();
-        rx.close();
-        drop(rx);
+        let finished =
+            tokio::time::timeout(Duration::from_millis(1000), handle).await;
+        assert!(
+            finished.is_ok(),
+            "shutdown must cancel an in-flight poll and exit the loop"
+        );
+        assert!(rx.try_recv().is_err(), "a hung poll must not have fanned out");
+    }
+
+    #[tokio::test]
+    async fn batch_is_fanned_out_even_when_cursor_persist_fails() {
+        // Dispatch-before-persist (hermes): a failed cursor write must never
+        // cost the batch — the next poll replays it and dedupe drops what
+        // was already delivered.
+        let dir = tempdir("persist-fail");
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let cursor = Arc::new(CursorStore::load(&dir).unwrap());
+        let t = Arc::new(FakeTransport::new_looping(vec![
+            json_resp(&serde_json::json!({"ret":0,"get_updates_buf":"buf-x","msgs":[user_msg(101)]})),
+        ]));
+        let mut poller = Poller::new(
+            t,
+            IlinkHeaders {
+                base_url: BASE.into(),
+                token: Some("tok".into()),
+                channel_version: crate::net::headers::CHANNEL_VERSION.into(),
+            },
+            cursor,
+            tx,
+            shutdown_rx,
+            Duration::ZERO,
+        );
+        poller.empty_round_delay = Duration::from_millis(5);
+        // Read-only data dir → the cursor tmp-write fails.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        }
+        tokio::spawn(poller.run());
+        match next_event(&mut rx).await {
+            PollEvent::Messages(m) => assert_eq!(m[0].message_id.0, 101),
+            other => panic!("want messages despite persist failure, got {other:?}"),
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        shutdown_tx.send(true).unwrap();
     }
 
     #[test]

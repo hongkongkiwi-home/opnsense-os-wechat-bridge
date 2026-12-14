@@ -18,6 +18,8 @@ pub struct RecordedRequest {
     pub body: Option<Vec<u8>>,
     /// The client timeout passed to the transport (adoption assertions).
     pub timeout: std::time::Duration,
+    /// Arrival instant, for pacing assertions (chunk spacing, backoff gaps).
+    pub sent_at: std::time::Instant,
 }
 
 impl RecordedRequest {
@@ -41,6 +43,9 @@ pub enum Scripted {
     /// Transport-level timeout (the send path must NOT retry these).
     Timeout,
     Io(String),
+    /// A request future that never resolves (poll shutdown tests observe
+    /// cancellation of an in-flight request).
+    Hang,
 }
 
 /// Block on a future using a current-thread tokio runtime (tests run without
@@ -129,12 +134,14 @@ impl Transport for FakeTransport {
         body: Option<Bytes>,
         _timeout: std::time::Duration,
     ) -> BoxFuture<'_, Result<HttpResponse, NetError>> {
+        let sent_at = std::time::Instant::now();
         self.requests.lock().unwrap().push(RecordedRequest {
             method: method.to_string(),
             url: url.to_string(),
             headers: headers.to_vec(),
             body: body.as_deref().map(<[u8]>::to_vec),
             timeout: _timeout,
+            sent_at,
         });
         // Pull the next scripted outcome: pop the queue, or replay the last
         // rendered outcome when looping (script exhausted).
@@ -145,19 +152,28 @@ impl Transport for FakeTransport {
                     if self.loop_tail {
                         *self.last.lock().unwrap() = Some(entry.clone());
                     }
-                    render(entry)
+                    entry
                 }
-                None if self.loop_tail => render(
-                    self.last
-                        .lock()
-                        .unwrap()
-                        .clone()
-                        .expect("looping FakeTransport needs a non-empty script"),
-                ),
+                None if self.loop_tail => self
+                    .last
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .expect("looping FakeTransport needs a non-empty script"),
                 None => panic!("FakeTransport script exhausted — add a scripted response"),
             }
         };
-        Box::pin(async move { next })
+        Box::pin(async move {
+            match next {
+                Scripted::Hang => {
+                    // Never resolves; only task cancellation (shutdown select)
+                    // or dropping the poller ends it.
+                    futures_util::future::pending::<()>().await;
+                    unreachable!("pending() never yields");
+                }
+                other => render(other),
+            }
+        })
     }
 }
 
@@ -167,5 +183,7 @@ fn render(entry: Scripted) -> Result<HttpResponse, NetError> {
         Scripted::Resp(r) => Ok(r),
         Scripted::Timeout => Err(NetError::Timeout),
         Scripted::Io(msg) => Err(NetError::Io(std::io::Error::other(msg))),
+        // Handled in the request future (must never resolve); unreachable here.
+        Scripted::Hang => Err(NetError::Timeout),
     }
 }
