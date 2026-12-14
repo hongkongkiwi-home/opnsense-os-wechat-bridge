@@ -463,9 +463,14 @@ same pattern as whatsapp-bridge's `whatsappbridge` template:
 
 **configd actions** (`actions_wechatbridge.conf`): `reconfigure`, `start`, `stop`, `restart`,
 `status`, `token`, `qr` (start login, prints JSON), `qrstatus` (`%s` = login_id), `qrverify`
-(`%s %s`), `logout`, `pull` (`%s` = to), `sendtext` (`%s %s`), `webhooktest` — all thin wrappers in
-`wechatbridge_ctl.sh` (adapted from whatsapp-bridge's ctl: python3 XML read of /conf/config.xml +
-urllib call to `127.0.0.1:<port>` with `Authorization: Bearer <data_dir/api-token>`).
+(`%s %s`), `logout`, `pull` (`%s` = to), `sendtext` (`%s %s`), `webhooktest`. **All actions run in
+Rust**: configd invokes `wechatbridge-daemon` CLI subcommands (smartone-aon-daemon house pattern —
+NOT the python3-in-shell approach from the older whatsapp-bridge sibling). `wechatbridge-daemon ctl
+<subcommand>` reads `//OPNsense/WechatBridge/general` from `/conf/config.xml` via quick-xml (already
+the house pattern in smartone's `config.rs`), reads `<data_dir>/api-token`, calls the local HTTP API
+on `127.0.0.1:<port>` with `Authorization: Bearer`, and prints one JSON line (configd
+`script_output` feeds it straight to the GUI). Shell remains only where the platform requires it:
+`rc.d/wechatbridge` (rc.subr) and `reconfigure` template reload glue.
 
 **rc.d** (`src/etc/rc.d/wechatbridge`): copy of whatsapp-bridge's script with renames
 (`daemon -r -S -T wechatbridge -p /var/run/wechatbridge.pid /usr/bin/env …`),
@@ -814,6 +819,17 @@ Commit `feat(api): history + sse replay`.
 Tests: signature golden vectors; retry/backoff against a local axum server that fails N times.
 Commit `feat(webhook): signed dispatch with backoff`.
 
+**Task 3.6 — ctl CLI subcommands (Rust, no python3)** (~45 min)
+- `src/cli.rs`: `wechatbridge-daemon ctl <status|token|qr|qr-status --login-id|qr-verify --login-id --code|logout|pull --to|send --to --text|webhook-test>` — reads `//OPNsense/WechatBridge/general`
+  from `/conf/config.xml` (add `quick-xml = { version = "0.37", features = ["serialize"] }`, pure
+  Rust, reuses the existing Transport + headers helpers), reads `<data_dir>/api-token`, calls
+  `127.0.0.1:<port>` + Bearer, prints exactly one JSON line to stdout (configd `script_output`
+  contract); exit code 0/1; never panics. Unit tests: config.xml parsing (missing nodes → defaults),
+  one-JSON-line output shape, token-file handling.
+- Verify: `cargo test`; manual: run the server locally, `daemon/target/debug/wechatbridge-daemon ctl status`
+  → single JSON line with `"ok"`.
+- Commit `feat(daemon): ctl cli subcommands (configd script_output)`.
+
 **Milestone check (end of Phase 3)**: `sh scripts/build-freebsd.sh && sh scripts/deploy.sh root@192.168.30.1`,
 then on the router: configure plugin (Phase 5 will formalize; for now run the binary manually with
 env vars), QR login from `/ui/`, send to yourself via `/api/v1/send`, receive via `/api/v1/events`.
@@ -874,8 +890,9 @@ This is the first real-world proof — do not proceed until a live WeChat messag
   `forms/general.xml`, `index.volt` (add QR panel + events feed), ACL, Menu, Migrations,
   `plugins.inc.d/wechatbridge.inc` (service entry, pidfile `/var/run/wechatbridge.pid`),
   rc.d script, rc.syshook `91-wechatbridge`, `actions_wechatbridge.conf` (actions listed in
-  §Packaging), `wechatbridge_ctl.sh` (add `qr`, `qrstatus %s`, `qrverify %s %s`, `pull %s`),
-  `read_logs.sh`, Syslog filter, `+TARGETS` (`wechatbridge:/etc/rc.conf.d/wechatbridge`),
+  §Packaging — each invokes `wechatbridge-daemon ctl …`, no python3 anywhere),
+  `wechatbridge_ctl.sh` reduced to the two platform-required sh wrappers (`reconfigure`:
+  template reload + service restart; `read_logs.sh`: syslog tail), Syslog filter, `+TARGETS` (`wechatbridge:/etc/rc.conf.d/wechatbridge`),
   Jinja template writing `whatsappbridge_enable` → `wechatbridge_enable` env line, version JSON,
   widget JS + Metadata XML (status: logged-in, contacts, pending count).
 - PHP substitution map: `WhatsappBridge`→`WechatBridge`, `whatsappbridge`→`wechatbridge`,
