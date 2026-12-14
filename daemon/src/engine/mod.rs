@@ -757,11 +757,45 @@ impl Engine {
             log::error!("cannot write media file {}: {e}", path.display());
             return None;
         }
-        Some(serde_json::json!({
+        let mut meta = serde_json::json!({
             "path": format!("/media/{name}"),
             "mime": crate::ilink::media::media_mime(kind),
             "size": data.len(),
-        }))
+        });
+        // Voice: decode SILK → WAV alongside the original so consumers get a
+        // playable file (vendored pure-Rust silkr-core). Decoding is
+        // best-effort: the .silk stays the source of truth and
+        // voice_item.text remains the transcript.
+        if kind == crate::ilink::media::MediaKind::Voice {
+            match crate::ilink::silk::decode(&data) {
+                Ok(decoded) => {
+                    let wav_name = format!(
+                        "{}.wav",
+                        name.strip_suffix(".silk").unwrap_or(&name)
+                    );
+                    let wav_path = dir.join(&wav_name);
+                    match std::fs::write(
+                        &wav_path,
+                        crate::ilink::silk::wav(&decoded.pcm, decoded.sample_rate),
+                    ) {
+                        Ok(()) => {
+                            meta["wav_path"] =
+                                serde_json::Value::String(format!("/media/{wav_name}"));
+                            meta["audio"] = serde_json::json!({
+                                "format": "wav",
+                                "sample_rate": decoded.sample_rate,
+                                "duration_ms": decoded.duration_ms,
+                            });
+                        }
+                        Err(e) => {
+                            log::warn!("cannot write wav {}: {e}", wav_path.display())
+                        }
+                    }
+                }
+                Err(e) => log::warn!("inbound voice decode failed (seq {}): {e}", entry.seq),
+            }
+        }
+        Some(meta)
     }
 
     /// Alert: a QR login confirmed and the session persisted. The QR flow
@@ -1461,6 +1495,54 @@ mod tests {
         let first = fx.hooks.request(0).body_json();
         assert!(first["quoted_text"].is_null());
         let _ = raw;
+        let _ = std::fs::remove_dir_all(&fx.dir);
+    }
+
+    #[tokio::test]
+    async fn inbound_voice_is_decoded_to_wav_and_fanned_out() {
+        use silkr_core::{BitRate, EncodeOptions, SampleRate};
+        let fx = fixture("voice-wav", true);
+        // Real SILK payload via the vendored encoder (Tencent framing).
+        let silk = silkr_core::encode_silk(
+            &vec![0u8; 960],
+            EncodeOptions {
+                sample_rate: SampleRate::Hz24000,
+                bit_rate: BitRate::try_from(48_000).unwrap(),
+                ..EncodeOptions::default()
+            },
+        )
+        .expect("encode");
+        // CDN download serves the .silk bytes.
+        fx.ilink.push_response(200, vec![], &silk);
+        let raw = serde_json::json!({
+            "seq": 500,
+            "message_id": 500,
+            "from_user_id": "u@im.wechat",
+            "message_type": 1,
+            "item_list": [{
+                "type": 3,
+                "voice_item": {"media": {"encrypt_query_param": "p1"}, "text": "hi"}
+            }],
+            "context_token": "ctx-1",
+        });
+        let m: Message = serde_json::from_value(raw).unwrap();
+        fx.engine
+            .handle_poll_event(PollEvent::Messages(vec![m]))
+            .await;
+        wait_for_requests(&fx.hooks, 1).await;
+        let body = fx.hooks.request(0).body_json();
+        let wav_rel = body["media"]["wav_path"]
+            .as_str()
+            .expect("wav_path in the fan-out payload")
+            .trim_start_matches("/media/")
+            .to_string();
+        assert!(wav_rel.ends_with(".wav"), "{wav_rel}");
+        assert_eq!(body["media"]["audio"]["format"], "wav");
+        assert_eq!(body["media"]["audio"]["sample_rate"], 24_000);
+        assert_eq!(body["media"]["audio"]["duration_ms"], 20);
+        // The wav file exists next to the .silk with a RIFF header.
+        let wav = std::fs::read(fx.dir.join("media").join(&wav_rel)).expect("wav on disk");
+        assert_eq!(&wav[0..4], b"RIFF");
         let _ = std::fs::remove_dir_all(&fx.dir);
     }
 

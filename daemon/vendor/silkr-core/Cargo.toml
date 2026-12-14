@@ -1,0 +1,14 @@
+[package]
+name = "silkr-core"
+version = "1.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "Pure Rust fixed-point SILK v3 audio codec and framing (vendored)"
+license = "MIT"
+repository = "https://github.com/Oppenheymu/Silkr"
+
+# Vendored from github.com/Oppenheymu/Silkr (crates/silkr-core) at
+# d66e01aa8edf9c494637c903fcbfb57720182ad5. MIT — see LICENSE/NOTICE.
+# Kept as a path dependency so the daemon build stays offline-capable
+# (the crate is not published on crates.io). `#![no_std]`, zero external
+# dependencies, `#![forbid(unsafe_code)]` — no C toolchain involved.

@@ -26,6 +26,9 @@ venv/
 
 # PHP / Node
 vendor/
+# Exception: the vendored pure-Rust SILK decoder is a build dependency.
+!daemon/vendor/
+!daemon/vendor/**
 node_modules/
 .phpunit.result.cache
 

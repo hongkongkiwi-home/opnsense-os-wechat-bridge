@@ -1232,9 +1232,12 @@ Remaining refinements (from the four follow-ups, now mostly shipped):
   self-alert ships; the GUI hook is Task 5.x territory.
 - Delivery overflow compat fields return null (gate keeps stage only); wire real values if a
   consumer ever asks.
-- SILK decode (deferred): inbound `.silk` served verbatim; playback needs a SILK v3 decoder —
-  no maintained pure-Rust decoder exists and the zero-C-dependency rule blocks pilk/silk-wasm.
-  `voice_item.text` (Tencent STT) stays the transcript of record.
+- SILK decode — SHIPPED via the vendored pure-Rust `silkr-core` codec
+  (github.com/Oppenheymu/Silkr, MIT, bit-exact vs the Skype SDK oracle, no C
+  toolchain). Inbound voice writes `<seq>-voice.wav` next to the `.silk`; the
+  fan-out media payload gains `wav_path` + `audio {format, sample_rate,
+  duration_ms}`. Failures are non-fatal — `.silk` and the STT transcript stay
+  the source of truth.
 
 Negative space (do NOT build): contacts browsing, group/room messaging, Moments — the iLink
 bot protocol has no such endpoints and cannot read the main account's chats (muse-wechat-ilink-skill

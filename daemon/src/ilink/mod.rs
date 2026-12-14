@@ -9,6 +9,7 @@ pub mod media;
 pub mod notify;
 pub mod poll;
 pub mod send;
+pub mod silk;
 pub mod types;
 pub mod typing;
 

@@ -20,6 +20,7 @@ fn content_type(name: &str) -> &'static str {
         "webp" => "image/webp",
         "mp4" => "video/mp4",
         "silk" => "audio/silk",
+        "wav" => "audio/wav",
         "amr" => "audio/amr",
         "txt" => "text/plain; charset=utf-8",
         "pdf" => "application/pdf",
