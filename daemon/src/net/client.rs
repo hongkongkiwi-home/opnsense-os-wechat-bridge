@@ -347,7 +347,7 @@ mod tests {
         assert_eq!(resp.status, 200);
         assert_eq!(
             resp.body.as_ref(),
-            format!("path=/ilink/bot/getupdates?x=1 xtest=hello body=ping").as_bytes()
+            "path=/ilink/bot/getupdates?x=1 xtest=hello body=ping".as_bytes()
         );
     }
 

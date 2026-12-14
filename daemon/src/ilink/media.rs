@@ -910,7 +910,7 @@ mod tests {
         let file = outbound_item(&upload, MediaKind::File, Some("report.pdf"), None).unwrap();
         let file_item = file.file_item.as_ref().unwrap();
         // Upstream quirk: file len is a STRING of the plaintext size.
-        assert_eq!(serde_json::to_value(&file_item).unwrap()["len"], serde_json::json!("100"));
+        assert_eq!(serde_json::to_value(file_item).unwrap()["len"], serde_json::json!("100"));
         assert_eq!(file_item.md5.as_deref(), Some("abc123"));
         assert_eq!(file_item.file_name.as_deref(), Some("report.pdf"));
 

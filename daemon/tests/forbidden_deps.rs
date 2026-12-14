@@ -35,10 +35,10 @@ fn no_c_compiling_deps_in_active_graph() {
     let mut found = HashSet::new();
     for line in tree.lines() {
         let pkg = line.trim_start_matches(['├', '└', '│', '─', ' ', '┐']);
-        if let Some((name, _)) = pkg.split_once(" v") {
-            if FORBIDDEN.contains(&name) {
-                found.insert(name.to_string());
-            }
+        if let Some((name, _)) = pkg.split_once(" v")
+            && FORBIDDEN.contains(&name)
+        {
+            found.insert(name.to_string());
         }
     }
     assert!(
