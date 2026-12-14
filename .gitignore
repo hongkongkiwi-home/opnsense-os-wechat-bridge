@@ -1,0 +1,68 @@
+# Build & packaging (FreeBSD / OPNsense)
+/dist/
+/.freebsd-sysroot/
+/work/
+/stage/
+*.pkg
+*.txz
+*.tbz
+*.tar.zst
+*.sha256
+
+# Rust (keep Cargo.lock tracked for binaries)
+target/
+/daemon/target/
+**/*.rs.bk
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/
+
+# PHP / Node
+vendor/
+node_modules/
+.phpunit.result.cache
+
+# Secrets, certs, and OPNsense config backups
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.crt
+*.p12
+*.pfx
+config.xml
+config.xml.*
+*.bak
+*.orig
+*.log
+
+# AI tool local state (keep tracked AGENTS.md & symlinks)
+.claude/settings.local.json
+.gemini/settings.local.json
+.codex/
+.aider*
+
+# OS & editors
+.DS_Store
+._*
+Thumbs.db
+Desktop.ini
+*.swp
+*.swo
+*~
+*.tmp
+.idea/
+.vscode/*
+!.vscode/extensions.json
+!.vscode/settings.json
+
+# Reference upstream implementations (cloned once, never tracked)
+/reference/

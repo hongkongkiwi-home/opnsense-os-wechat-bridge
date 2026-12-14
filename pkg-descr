@@ -1,0 +1,11 @@
+OPNsense plugin that hosts an always-on WeChat (iLink) bridge on the router.
+
+The bundled Rust daemon (wechatbridge-daemon) owns the WeChat iLink Bot API
+session via QR login and exposes it through a token-protected REST and SSE
+API, WeChat-Bridge compatible routes for existing integrations, and an
+iLink-protocol facade so LAN applications can share one router-hosted
+session without per-app QR logins. Includes service controls, live status,
+dashboard widget, syslog integration, webhook signing, and optional CIDR
+allow-listing.
+
+WWW: https://github.com/hongkongkiwi/opnsense-os-wechat-bridge
