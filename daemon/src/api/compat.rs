@@ -10,6 +10,7 @@
 //! `handle_events`). Deltas are documented in README.md.
 
 use std::convert::Infallible;
+use base64::Engine as _;
 
 use axum::extract::{Query, Request, State};
 use axum::http::{header, StatusCode};
@@ -29,7 +30,7 @@ use super::auth;
 use super::qr;
 use super::send::{
     json_body, map_send_response, multipart_body, send_media_core, send_result_json, MediaPayload,
-    FILE_MAX_BYTES, VIDEO_MAX_BYTES,
+    B64_BODY_MAX_BYTES, FILE_MAX_BYTES, VIDEO_MAX_BYTES, VOICE_MAX_BYTES,
 };
 use super::{err_resp, SharedState};
 
@@ -63,6 +64,14 @@ pub struct CompatQuery {
     pub file_name: Option<String>,
     pub filename: Option<String>,
     pub play_length: Option<String>,
+    /// `/api/send_voice` playtime (yuuouu accepts `playtime_ms`|`playtime`).
+    pub playtime_ms: Option<String>,
+    pub playtime: Option<String>,
+    /// `/api/send_reference` query aliases (yuuouu `quote_text`/`quote_title`).
+    pub ref_text: Option<String>,
+    pub quote_text: Option<String>,
+    pub ref_title: Option<String>,
+    pub quote_title: Option<String>,
     /// `/api/webhook?type=grafana` (the path segment wins when both exist).
     #[serde(rename = "type")]
     pub schema: Option<String>,
@@ -342,10 +351,249 @@ pub async fn send_file(
     compat_media(&state, MediaKind::File, q, req, FILE_MIN_BYTES).await
 }
 
+/// `POST /api/send_voice` — yuuouu parity (`handle_send_voice`,
+/// api_handlers.py:1332-1394): multipart | JSON
+/// `{to, playtime_ms|playtime, text, voice|audio: <b64>}` | raw body +
+/// `?to=&playtime_ms=`. SILK v3 only, 64 B – 10 MiB. NOTE: upstream accepts
+/// the send but never renders a voice bubble (muse/hermes/openclaw all
+/// report the drop) — the route exists for client parity, like yuuouu's.
+pub async fn send_voice(
+    State(state): State<SharedState>,
+    Query(q): Query<CompatQuery>,
+    req: Request,
+) -> Response {
+    if state.engine().is_none() {
+        return not_logged_in();
+    }
+    let content_type = req
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let query_playtime = q
+        .playtime_ms
+        .as_ref()
+        .or(q.playtime.as_ref())
+        .and_then(|s| s.trim().parse::<u64>().ok());
+    let fallback_to = q.to.clone().unwrap_or_default();
+    let mut voice_text = String::new();
+    let (payload, playtime_ms) = if content_type.starts_with("multipart/form-data") {
+        match multipart_body(req, &state, fallback_to).await {
+            Ok(p) => (p, query_playtime.unwrap_or(0)),
+            Err(resp) => return resp,
+        }
+    } else if content_type.starts_with("application/json") {
+        let bytes = match axum::body::to_bytes(req.into_body(), B64_BODY_MAX_BYTES).await {
+            Ok(b) => b,
+            Err(e) => return err_resp(StatusCode::BAD_REQUEST, format!("unreadable body: {e}")),
+        };
+        let v: Value = match serde_json::from_slice(&bytes) {
+            Ok(v) => v,
+            Err(e) => return err_resp(StatusCode::BAD_REQUEST, format!("invalid JSON: {e}")),
+        };
+        let to = v
+            .get("to")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let playtime = v
+            .get("playtime_ms")
+            .or_else(|| v.get("playtime"))
+            .and_then(Value::as_u64)
+            .or(query_playtime)
+            .unwrap_or(0);
+        let text = v
+            .get("text")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let data = match v
+            .get("voice")
+            .or_else(|| v.get("audio"))
+            .and_then(Value::as_str)
+        {
+            Some(b64) => match base64::engine::general_purpose::STANDARD.decode(b64.trim()) {
+                Ok(d) => d,
+                Err(e) => {
+                    return err_resp(StatusCode::BAD_REQUEST, format!("invalid base64: {e}"))
+                }
+            },
+            None => Vec::new(),
+        };
+        voice_text = text;
+        (
+            MediaPayload {
+                to: if to.is_empty() { fallback_to } else { to },
+                data,
+                file_name: None,
+                // Voice `text` is the transcript carried INSIDE the
+                // voice_item (yuuouu), not a caption — keep payload.text
+                // empty so no separate text message is sent.
+                text: None,
+                request_id: q.request_id.clone(),
+                allow_buffer: bool_value(q.allow_buffer.as_ref(), true),
+            },
+            playtime,
+        )
+    } else {
+        // Raw binary stream: `?to=` + `?playtime_ms=` carry the metadata.
+        let bytes = match axum::body::to_bytes(req.into_body(), VOICE_MAX_BYTES + 1024).await {
+            Ok(b) => b.to_vec(),
+            Err(e) => return err_resp(StatusCode::BAD_REQUEST, format!("unreadable body: {e}")),
+        };
+        (
+            MediaPayload {
+                to: fallback_to,
+                data: bytes,
+                file_name: None,
+                text: None,
+                request_id: q.request_id.clone(),
+                allow_buffer: bool_value(q.allow_buffer.as_ref(), true),
+            },
+            query_playtime.unwrap_or(0),
+        )
+    };
+    if payload.to.is_empty() {
+        return err_resp(StatusCode::BAD_REQUEST, "to is required");
+    }
+    if !crate::ilink::media::is_silk(&payload.data) {
+        return err_resp(
+            StatusCode::BAD_REQUEST,
+            "voice must be SILK v3 (#!SILK_V3); convert before uploading",
+        );
+    }
+    send_media_core(
+        &state,
+        MediaKind::Voice,
+        payload,
+        Some(super::super::engine::outbound::VoiceExtras {
+            playtime_ms,
+            text: std::mem::take(&mut voice_text),
+        }),
+    )
+    .await
+}
+
+/// `POST /api/send_reference` — yuuouu parity
+/// (`handle_send_reference` + `format_reference_fallback_text`,
+/// api_handlers.py:1465+, ilink.py:155-168,1135-1158): the server accepts
+/// `ref_msg` but the WeChat client never renders a native quote bubble, so
+/// yuuouu degrades to formatted text and flags the response
+/// `native_reference:false, fallback:"text_quote"`. Same here.
+pub async fn send_reference(
+    State(state): State<SharedState>,
+    Query(q): Query<CompatQuery>,
+    req: Request,
+) -> Response {
+    // JSON body optional; query params fill the gaps (body wins, like
+    // yuuouu's `data.get(...) or params.get(...)` chain).
+    let body: Option<Value> = {
+        let content_type = req
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        if content_type.starts_with("application/json") {
+            let bytes = match axum::body::to_bytes(req.into_body(), REFERENCE_BODY_MAX_BYTES).await {
+                Ok(b) => b,
+                Err(e) => return err_resp(StatusCode::BAD_REQUEST, format!("unreadable body: {e}")),
+            };
+            match serde_json::from_slice(&bytes) {
+                Ok(v) => Some(v),
+                Err(e) => return err_resp(StatusCode::BAD_REQUEST, format!("invalid JSON: {e}")),
+            }
+        } else {
+            None
+        }
+    };
+    let pick = |keys: &[&str]| -> String {
+        for k in keys {
+            if let Some(v) = body
+                .as_ref()
+                .and_then(|b| b.get(*k))
+                .and_then(Value::as_str)
+                .filter(|v| !v.is_empty())
+            {
+                return v.to_string();
+            }
+        }
+        for k in keys {
+            if let Some(s) = query_str(&q, k).filter(|s| !s.is_empty()) {
+                return s;
+            }
+        }
+        String::new()
+    };
+    let to = pick(&["to"]);
+    let text = pick(&["text", "content"]);
+    let ref_text = pick(&["ref_text", "quote_text"]);
+    let ref_title = pick(&["ref_title", "quote_title"]);
+    if to.is_empty() {
+        return err_resp(StatusCode::BAD_REQUEST, "to is required");
+    }
+    if text.is_empty() {
+        return err_resp(StatusCode::BAD_REQUEST, "reference body text is required");
+    }
+    if ref_text.is_empty() && ref_title.is_empty() {
+        return err_resp(
+            StatusCode::BAD_REQUEST,
+            "a reference needs ref_text or ref_title",
+        );
+    }
+    let mut params = send_params(&q, None);
+    params.to = to;
+    params.title = String::new();
+    params.text = reference_fallback_text(&text, &ref_text, &ref_title);
+    let resp = compat_send(&state, params, "reference").await;
+    rewrite_json_body(resp, |v| {
+        v["native_reference"] = json!(false);
+        v["fallback"] = json!("text_quote");
+    })
+    .await
+}
+
+/// yuuouu `format_reference_fallback_text` (app/ilink.py:155-168): the
+/// quoted preview is `title | first 80 chars of whitespace-normalized
+/// ref_text`, prefixed `[引用:…]` above the body text.
+pub(crate) fn reference_fallback_text(text: &str, ref_text: &str, ref_title: &str) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    let title = ref_title.trim();
+    if !title.is_empty() {
+        parts.push(title.to_string());
+    }
+    if !ref_text.is_empty() {
+        let normalized: String = ref_text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let mut cut: String = normalized.chars().take(80).collect();
+        if normalized.chars().count() > 80 {
+            cut.push_str("...");
+        }
+        parts.push(cut);
+    }
+    format!("[引用:{}]\n{}", parts.join(" | "), text)
+}
+
+/// One `CompatQuery` field by serde name (query fallback for the reference
+/// body picker).
+fn query_str(q: &CompatQuery, key: &str) -> Option<String> {
+    match key {
+        "to" => q.to.clone(),
+        "ref_text" => q.ref_text.clone(),
+        "quote_text" => q.quote_text.clone(),
+        "ref_title" => q.ref_title.clone(),
+        "quote_title" => q.quote_title.clone(),
+        "text" => q.text.clone(),
+        "content" => q.content.clone(),
+        _ => None,
+    }
+}
+
 /// yuuouu floors: images 100 B; videos/files have no local floor.
 const IMAGE_MIN_BYTES: usize = 100;
 const VIDEO_MIN_BYTES: usize = 0;
 const FILE_MIN_BYTES: usize = 0;
+/// `/api/send_reference` bodies are small text JSON.
+const REFERENCE_BODY_MAX_BYTES: usize = 64 * 1024;
 
 /// The three yuuouu body styles normalized onto the canonical media send.
 async fn compat_media(
@@ -424,7 +672,7 @@ async fn compat_media(
             "to is required (this bridge does not track a default contact)",
         );
     }
-    send_media_core(state, kind, payload).await
+    send_media_core(state, kind, payload, None).await
 }
 
 /// `POST /api/typing` — `{to}` (state defaults to start; yuuouu has no stop).
@@ -639,6 +887,8 @@ pub(crate) fn compat_router(state: SharedState) -> axum::Router<SharedState> {
         .route("/send_image", post(send_image))
         .route("/send_video", post(send_video))
         .route("/send_file", post(send_file))
+        .route("/send_voice", post(send_voice))
+        .route("/send_reference", post(send_reference))
         .route("/typing", post(typing))
         .route("/contacts", get(contacts))
         .route("/events", get(events))
@@ -674,7 +924,6 @@ mod tests {
     };
     use super::super::lock_or_recover;
     use super::*;
-    use base64::Engine as _;
     use serde_json::json;
 
     #[test]
@@ -756,6 +1005,129 @@ mod tests {
         assert_eq!(b["ok"], true);
         assert_eq!(b["buffered"], true);
         assert_eq!(b["delivery_stage"], "buffered");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// SILK v3 payload ≥ the 64 B yuuouu floor.
+    fn silk_bytes() -> Vec<u8> {
+        let mut v = b"#!SILK_V3".to_vec();
+        v.extend(std::iter::repeat_n(0u8, 60));
+        v
+    }
+
+    #[tokio::test]
+    async fn send_voice_json_b64_goes_native() {
+        let (_state, dir, fake, client) = app_with_contact().await;
+        script_media_upload(&fake, 77);
+        let silk = silk_bytes();
+        let r = client
+            .post_json(
+                &format!("/api/send_voice?token={TEST_TOKEN}"),
+                Some(TEST_TOKEN),
+                json!({
+                    "to": "Alice",
+                    "voice": base64::engine::general_purpose::STANDARD.encode(&silk),
+                    "playtime_ms": 1500,
+                    "text": "hi",
+                }),
+            )
+            .await;
+        assert_eq!(r.status, 200, "{}", r.json());
+        assert_eq!(r.json()["ok"], true);
+        // getuploadurl → CDN → sendmessage; the sendmessage carried a
+        // voice_item with yuuouu's 16-bit / 8 kHz metadata.
+        assert_eq!(fake.request_count(), 3);
+        let body = fake.request(2).body_json();
+        let item = &body["msg"]["item_list"][0];
+        assert_eq!(item["type"], 3);
+        assert_eq!(item["voice_item"]["sample_rate"], 8000);
+        assert_eq!(item["voice_item"]["bits_per_sample"], 16);
+        assert_eq!(item["voice_item"]["encode_type"], 1);
+        assert_eq!(item["voice_item"]["playtime"], 1500);
+        assert_eq!(item["voice_item"]["text"], "hi");
+        assert_eq!(item["voice_item"]["media"]["encrypt_query_param"], "dl-1");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn send_voice_rejects_non_silk_and_undersized() {
+        let (_state, dir, _fake, client) = app_with_contact().await;
+        // Not SILK.
+        let r = client
+            .post_json(
+                &format!("/api/send_voice?token={TEST_TOKEN}"),
+                Some(TEST_TOKEN),
+                json!({
+                    "to": "Alice",
+                    "voice": base64::engine::general_purpose::STANDARD.encode(vec![7u8; 200]),
+                }),
+            )
+            .await;
+        assert_eq!(r.status, 400);
+        // Below the 64 B floor.
+        let short = b"#!SILK_V3x".to_vec();
+        let r = client
+            .post_json(
+                &format!("/api/send_voice?token={TEST_TOKEN}"),
+                Some(TEST_TOKEN),
+                json!({
+                    "to": "Alice",
+                    "voice": base64::engine::general_purpose::STANDARD.encode(&short),
+                }),
+            )
+            .await;
+        assert_eq!(r.status, 400);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn send_reference_falls_back_to_text_with_flags() {
+        let (_state, dir, fake, client) = app_with_contact().await;
+        fake.push_json(200, &json!({"ret":0,"message_id": 55}));
+        let r = client
+            .post_json(
+                &format!("/api/send_reference?token={TEST_TOKEN}"),
+                Some(TEST_TOKEN),
+                json!({
+                    "to": "Alice",
+                    "text": "the reply",
+                    "ref_text": "the quoted original",
+                    "ref_title": "Re: subject",
+                }),
+            )
+            .await;
+        assert_eq!(r.status, 200, "{}", r.json());
+        let b = r.json();
+        assert_eq!(b["ok"], true);
+        assert_eq!(b["native_reference"], false);
+        assert_eq!(b["fallback"], "text_quote");
+        let body = fake.request(0).body_json();
+        let sent = body["msg"]["item_list"][0]["text_item"]["text"]
+            .as_str()
+            .unwrap();
+        assert_eq!(sent, "[引用:Re: subject | the quoted original]\nthe reply");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn send_reference_requires_body_and_reference() {
+        let (_state, dir, _fake, client) = app_with_contact().await;
+        let r = client
+            .post_json(
+                &format!("/api/send_reference?token={TEST_TOKEN}"),
+                Some(TEST_TOKEN),
+                json!({"to": "Alice", "text": "x"}),
+            )
+            .await;
+        assert_eq!(r.status, 400, "no ref_text/ref_title → 400");
+        let r = client
+            .post_json(
+                &format!("/api/send_reference?token={TEST_TOKEN}"),
+                Some(TEST_TOKEN),
+                json!({"to": "Alice", "ref_title": "t"}),
+            )
+            .await;
+        assert_eq!(r.status, 400, "empty body text → 400");
         std::fs::remove_dir_all(dir).ok();
     }
 
@@ -1065,6 +1437,8 @@ mod tests {
             "/api/send",
             "/api/push",
             "/api/send_image",
+            "/api/send_voice",
+            "/api/send_reference",
             "/api/typing",
             "/api/contacts",
             "/api/events",

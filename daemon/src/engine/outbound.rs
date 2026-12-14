@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use futures_util::future::BoxFuture;
 
 use crate::ilink::errors::IlinkError;
-use crate::ilink::media::{outbound_item, upload_media, MediaKind};
+use crate::ilink::media::{outbound_item, outbound_voice_item, upload_media, MediaKind};
 use crate::ilink::send::{new_client_id, send_envelope, send_text, SendOutcome, TEXT_CHUNK_WARN};
 use crate::ilink::typing::{send_typing, TypingCache, TypingState};
 use crate::net::headers::IlinkHeaders;
@@ -113,6 +113,17 @@ pub struct MediaSendRequest<'a> {
     pub file_name: Option<&'a str>,
     pub request_id: Option<&'a str>,
     pub allow_buffer: bool,
+    /// yuuouu `/api/send_voice` parity: playtime + transcript for the native
+    /// `voice_item`. Only the compat voice route sets this; canonical voice
+    /// stays a static 400 (upstream never renders the bubble).
+    pub voice_extras: Option<VoiceExtras>,
+}
+
+/// Voice metadata for [`MediaSendRequest::voice_extras`].
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct VoiceExtras {
+    pub playtime_ms: u64,
+    pub text: String,
 }
 
 /// Result of one logical send (mapped to HTTP in Phase 3).
@@ -434,20 +445,28 @@ impl Engine {
                 )
                 .await
                 {
-                    Ok(upload) => match outbound_item(&upload, req.kind, req.file_name, None) {
-                        Ok(item) => {
-                            send_envelope(
-                                &*self.transport,
-                                &self.headers,
-                                &user_id,
-                                vec![item],
-                                ctx_token.as_deref(),
-                                &client_id,
-                            )
-                            .await
+                    Ok(upload) => {
+                        let item = if req.kind == MediaKind::Voice {
+                            let vx = req.voice_extras.clone().unwrap_or_default();
+                            Ok(outbound_voice_item(&upload, vx.playtime_ms, &vx.text))
+                        } else {
+                            outbound_item(&upload, req.kind, req.file_name, None)
+                        };
+                        match item {
+                            Ok(item) => {
+                                send_envelope(
+                                    &*self.transport,
+                                    &self.headers,
+                                    &user_id,
+                                    vec![item],
+                                    ctx_token.as_deref(),
+                                    &client_id,
+                                )
+                                .await
+                            }
+                            Err(e) => SendOutcome::Failed(e),
                         }
-                        Err(e) => SendOutcome::Failed(e),
-                    },
+                    }
                     Err(e) => SendOutcome::Failed(e),
                 };
                 let stage = self.gate.register_send_result(&user_id, None, status, &outcome);

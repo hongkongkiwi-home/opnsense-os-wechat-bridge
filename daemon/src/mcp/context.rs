@@ -127,7 +127,7 @@ async fn run_tool(
                     .and_then(Value::as_bool)
                     .unwrap_or(true),
             };
-            Ok(collect(send_media_core(state, kind, payload).await).await)
+            Ok(collect(send_media_core(state, kind, payload, None).await).await)
         }
         "send_typing" => {
             let resp = typing_core(

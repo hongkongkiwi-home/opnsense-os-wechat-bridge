@@ -447,6 +447,11 @@ pub struct VoiceItem {
     pub playtime: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub encode_type: Option<i64>,
+    /// yuuouu outbound parity (§send_voice): 16-bit / 8 kHz.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bits_per_sample: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sample_rate: Option<i64>,
 }
 
 /// Inbound quote/reference (outbound quotes are not possible upstream).

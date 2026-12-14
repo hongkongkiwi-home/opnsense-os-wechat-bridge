@@ -25,6 +25,9 @@ use super::{err_resp, SharedState};
 pub const IMAGE_MAX_BYTES: usize = 10 * 1024 * 1024;
 pub const VIDEO_MAX_BYTES: usize = 50 * 1024 * 1024;
 pub const FILE_MAX_BYTES: usize = 100 * 1024 * 1024;
+/// yuuouu voice caps (app/webapp/api_handlers.py:1380-1385).
+pub const VOICE_MAX_BYTES: usize = 10 * 1024 * 1024;
+pub const VOICE_MIN_BYTES: usize = 64;
 
 /// JSON b64 media bodies carry the binary cap plus base64 expansion plus
 /// JSON overhead: `FILE_MAX_BYTES * 4/3 + 1024` (replaces the loose
@@ -300,14 +303,17 @@ pub async fn send_media(
         Ok(p) => p,
         Err(resp) => return resp,
     };
-    send_media_core(&state, kind, payload).await
+    send_media_core(&state, kind, payload, None).await
 }
 
-/// Media send core (shared with the MCP `send_media` tool).
+/// Media send core (shared with the MCP `send_media` tool). `voice` carries
+/// the yuuouu `/api/send_voice` extras when `kind` is `Voice`; canonical
+/// media routes never set it.
 pub(crate) async fn send_media_core(
     state: &SharedState,
     kind: MediaKind,
     payload: MediaPayload,
+    voice: Option<super::super::engine::outbound::VoiceExtras>,
 ) -> Response {
     let Some(engine) = state.engine() else {
         return err_resp(StatusCode::SERVICE_UNAVAILABLE, "not logged in");
@@ -315,8 +321,16 @@ pub(crate) async fn send_media_core(
     let cap = match kind {
         MediaKind::Image => IMAGE_MAX_BYTES,
         MediaKind::Video => VIDEO_MAX_BYTES,
-        MediaKind::File | MediaKind::Voice => FILE_MAX_BYTES,
+        MediaKind::File => FILE_MAX_BYTES,
+        // yuuouu voice caps: 64 B minimum, 10 MiB maximum.
+        MediaKind::Voice => VOICE_MAX_BYTES,
     };
+    if kind == MediaKind::Voice && payload.data.len() < VOICE_MIN_BYTES {
+        return err_resp(
+            StatusCode::BAD_REQUEST,
+            "voice data too small (minimum 64 bytes)",
+        );
+    }
     if payload.data.len() > cap {
         return err_resp(
             StatusCode::BAD_REQUEST,
@@ -344,6 +358,7 @@ pub(crate) async fn send_media_core(
                 file_name: payload.file_name.as_deref(),
                 request_id: payload.request_id.as_deref(),
                 allow_buffer: payload.allow_buffer,
+                voice_extras: voice.clone(),
             })
             .await;
         last = Some(resp.clone());

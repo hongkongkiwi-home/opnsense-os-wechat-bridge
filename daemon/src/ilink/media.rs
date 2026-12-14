@@ -11,6 +11,7 @@ use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
 
 use crate::ilink::errors::{classify, IlinkError};
 use crate::ilink::types::{item_type, CdnMedia, ImageItem, FileItem, Item, UploadReq, UploadResp,
+                          VoiceItem,
     VideoItem};
 use crate::net::client::Transport;
 use crate::net::headers::{build_with_body, IlinkHeaders};
@@ -552,6 +553,39 @@ pub fn outbound_item(
         },
     };
     Ok(item)
+}
+
+/// Outbound voice item (yuuouu `send_voice` parity, app/ilink.py:921-953):
+/// native `voice_item` with 16-bit/8 kHz SILK metadata. NOTE: muse/hermes/
+/// openclaw all report upstream accepts this send (ret 0) but never renders
+/// the bubble — yuuouu ships the endpoint anyway for client parity, so the
+/// compat `/api/send_voice` route allows it; the canonical API keeps its
+/// static 400.
+pub fn outbound_voice_item(upload: &UploadedMedia, playtime_ms: u64, text: &str) -> Item {
+    Item {
+        r#type: item_type::VOICE,
+        text_item: None,
+        image_item: None,
+        video_item: None,
+        file_item: None,
+        voice_item: Some(VoiceItem {
+            media: Some(upload.media.clone()),
+            text: (!text.is_empty()).then(|| text.to_string()),
+            playtime: Some(playtime_ms),
+            encode_type: Some(1),
+            bits_per_sample: Some(16),
+            sample_rate: Some(8000),
+        }),
+        ref_msg: None,
+        extra: Default::default(),
+    }
+}
+
+/// SILK v3 magic (`#!SILK_V3`), optionally prefixed by the 0x02 length byte
+/// WeChat files carry (yuuouu `is_silk`, app/media.py:429-431).
+pub fn is_silk(data: &[u8]) -> bool {
+    const MAGIC: &[u8] = b"#!SILK_V3";
+    data.starts_with(MAGIC) || (data.starts_with(&[0x02]) && data[1..].starts_with(MAGIC))
 }
 
 /// Download (and optionally decrypt) a medium. `url_or_param` is either the
