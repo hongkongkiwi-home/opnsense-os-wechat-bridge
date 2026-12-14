@@ -1148,6 +1148,11 @@ gains `accounts: [...]`, top-level fields stay = default account. (~60 min) Comm
 **Task 7.3** — GUI: account selector in index.volt + widget multi-line status. (~30 min)
 Commit `feat(plugin): multi-account UI`.
 
+SHIPPED 2026-12-15 (tasks 7.1–7.3): `d1a6d9d` multi-account layout,
+`3851908` accounts API + scoping + facade binding, `84cee3a` UI. Follow-ups not built
+(deliberate): per-account RBAC beyond the single API token, purge-by-UI (API/CLI only),
+cross-account broadcast, account-scoped MCP tool params (MCP tools default the account).
+
 ### Phase 8 — Polish
 
 - **8.1 markdown strip mode** (`markdown.rs`): per openclaw markdown-filter.ts — strip H5/H6,
