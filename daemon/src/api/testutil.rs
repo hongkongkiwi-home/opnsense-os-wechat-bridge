@@ -40,11 +40,17 @@ pub fn test_config(cidr: &str) -> (Config, PathBuf) {
 }
 
 /// AppState with a FakeTransport underneath (scripts drive ilink responses).
-pub fn test_state(
+pub fn test_state(cidr: &str) -> (SharedState, PathBuf, Arc<FakeTransport>) {
+    test_state_with(cidr, Arc::new(FakeTransport::new(Vec::new())))
+}
+
+/// AppState over a caller-built transport (looping fakes for engine-backed
+/// lifecycle tests).
+pub fn test_state_with(
     cidr: &str,
+    fake: Arc<FakeTransport>,
 ) -> (SharedState, PathBuf, Arc<FakeTransport>) {
     let (cfg, dir) = test_config(cidr);
-    let fake = Arc::new(FakeTransport::new(Vec::new()));
     let transport: Arc<dyn Transport> = fake.clone();
     let webhook = crate::webhook::WebhookDispatcher::start(
         transport.clone(),

@@ -6,13 +6,16 @@
 
 pub mod auth;
 pub mod media;
+pub mod qr;
 pub mod sse;
+pub mod status;
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
 use axum::response::{IntoResponse, Response};
-use axum::{http::StatusCode, routing::get, Json, Router};
+use axum::{http::StatusCode, routing::{get, post}, Json, Router};
 use serde_json::json;
 use tokio::sync::watch;
 
@@ -43,6 +46,8 @@ pub struct AppState {
     /// Watch sender stopping the current poll loop (`true` = stop). A fresh
     /// channel is minted per installed engine.
     poll_ctl: Mutex<Option<watch::Sender<bool>>>,
+    /// In-flight QR logins keyed by login_id (§Task 3.2).
+    pub qr: Mutex<HashMap<String, qr::QrEntry>>,
     /// SSE hub: ring + live fan-out for `/api/v1/events`.
     pub sse: sse::Hub,
 }
@@ -71,6 +76,7 @@ impl AppState {
             webhook,
             engine: Mutex::new(None),
             poll_ctl: Mutex::new(None),
+            qr: qr::qr_map(),
             sse: sse::Hub::new(),
         }
     }
@@ -133,6 +139,11 @@ pub(crate) fn err_resp(status: StatusCode, error: impl std::fmt::Display) -> Res
 /// CIDR applies to every route; the token check only to `/api/v1`.
 pub fn router(state: SharedState) -> Router {
     let api = Router::new()
+        .route("/status", get(status::status))
+        .route("/qr/start", post(qr::start))
+        .route("/qr/status", get(qr::status))
+        .route("/qr/verify", post(qr::verify))
+        .route("/logout", post(qr::logout))
         // Unknown /api/v1 paths still answer with the JSON envelope — and
         // keep the router non-empty so the auth layer actually runs.
         .fallback(|| async { err_resp(StatusCode::NOT_FOUND, "not found") })
@@ -143,12 +154,22 @@ pub fn router(state: SharedState) -> Router {
     Router::new()
         .route("/healthz", get(healthz))
         .route("/media/{*file}", get(media::serve))
+        .route("/ui", get(webui_page))
+        .route("/ui/", get(webui_page))
         .nest("/api/v1", api)
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             auth::cidr_check,
         ))
         .with_state(state)
+}
+
+async fn webui_page() -> Response {
+    (
+        [(axum::http::header::CONTENT_TYPE, "text/html; charset=utf-8")],
+        crate::webui::html(),
+    )
+        .into_response()
 }
 
 async fn healthz() -> Response {
@@ -185,6 +206,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ui_page_is_served_without_a_token() {
+        let (status, _body) = probe("", "/ui", None).await;
+        assert_eq!(status, 200, "/ui is unauthenticated (token prompt lives in the page)");
+        let (state, dir, _fake) = test_state("");
+        let addr = spawn_app(state).await;
+        let client = TestClient::new(addr);
+        let r = client.get("/ui/", None).await;
+        assert_eq!(r.status, 200);
+        assert!(r.header("content-type").unwrap_or("").starts_with("text/html"));
+        let html = String::from_utf8_lossy(&r.body).to_string();
+        assert!(html.contains("api/v1/qr/start"), "page drives the QR endpoints");
+        assert!(html.contains("EventSource"), "events panel uses SSE");
+        assert!(!html.contains("http://") && !html.contains("https://"),
+            "single-file page: no external URLs");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
     async fn missing_token_is_unauthorized() {
         let (status, body) = probe("", "/api/v1/status", None).await;
         assert_eq!(status, 401);
@@ -201,8 +240,9 @@ mod tests {
 
     #[tokio::test]
     async fn bearer_header_is_accepted() {
-        let (status, _) = probe("", "/api/v1/status", Some(TEST_TOKEN)).await;
-        assert_eq!(status, 404, "past auth, route skeleton has no handlers yet");
+        let (status, body) = probe("", "/api/v1/__nope", Some(TEST_TOKEN)).await;
+        assert_eq!(status, 404, "past auth; the JSON fallback answers");
+        assert_eq!(body["error"], "not found");
     }
 
     #[tokio::test]
@@ -213,24 +253,26 @@ mod tests {
         let resp = client
             .send(
                 axum::http::Method::GET,
-                "/api/v1/status",
+                "/api/v1/__nope",
                 vec![("x-api-token".to_string(), TEST_TOKEN.to_string())],
                 None,
             )
             .await;
         std::fs::remove_dir_all(dir).ok();
-        assert_eq!(resp.status, 404, "past auth");
+        assert_eq!(resp.status, 404, "past auth; the JSON fallback answers");
+        assert_eq!(resp.json()["error"], "not found");
     }
 
     #[tokio::test]
     async fn query_token_is_accepted() {
-        let (status, _) = probe(
+        let (status, body) = probe(
             "",
-            &format!("/api/v1/status?token={TEST_TOKEN}&other=1"),
+            &format!("/api/v1/__nope?token={TEST_TOKEN}&other=1"),
             None,
         )
         .await;
-        assert_eq!(status, 404, "past auth");
+        assert_eq!(status, 404, "past auth; the JSON fallback answers");
+        assert_eq!(body["error"], "not found");
     }
 
     #[tokio::test]

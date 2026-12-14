@@ -90,6 +90,12 @@ pub struct Engine {
     pub opts: EngineOptions,
     /// Stable account key for webhook payloads (session.account_id).
     pub account_id: String,
+    /// The login credential this engine was built around (§status fields,
+    /// CDN base for media, re-login refresh).
+    pub session: Session,
+    /// Last anomaly surfaced to /api/v1/status `last_error` (set on session
+    /// expiry (-14); None otherwise). (ts, message).
+    last_error: Mutex<Option<(u64, String)>>,
     pub transport: Arc<dyn Transport>,
     pub headers: IlinkHeaders,
     pub cursor: Arc<CursorStore>,
@@ -144,6 +150,8 @@ impl Engine {
         Ok(Arc::new(Self {
             account_id: session.account_id.clone(),
             opts,
+            session: session.clone(),
+            last_error: Mutex::new(None),
             transport,
             headers,
             cursor,
@@ -163,6 +171,16 @@ impl Engine {
     /// Subscribe to the event bus (SSE Phase 3, tests).
     pub fn subscribe(&self) -> broadcast::Receiver<Event> {
         self.bus.subscribe()
+    }
+
+    /// §status `last_error`: (timestamp, message) of the last anomaly, or
+    /// None while healthy.
+    #[allow(dead_code)] // task 3.2 status endpoint
+    pub fn last_error(&self) -> Option<(u64, String)> {
+        self.last_error
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// The poll loop: spawns the Phase 1 poller and consumes its events,
@@ -337,6 +355,10 @@ impl Engine {
 
     fn handle_session_expired(&self) {
         log::warn!("session expired (-14); fanning out session.expired");
+        *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = Some((
+            unix_now(),
+            "session expired (iLink ret=-14); scan a new QR code to re-login".into(),
+        ));
         let _ = self.bus.send(Event::SessionExpired);
         self.webhook.emit(
             "session.expired",

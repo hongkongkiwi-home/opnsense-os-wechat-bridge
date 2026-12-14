@@ -191,6 +191,19 @@ impl Config {
         Ok(token)
     }
 
+    /// Engine tunables derived from this config (main + QR re-login build).
+    #[allow(dead_code)] // task 3.2 QR login rebuild path
+    pub fn engine_options(&self) -> crate::engine::EngineOptions {
+        crate::engine::EngineOptions {
+            auto_flush: self.auto_flush,
+            send_spacing: std::time::Duration::from_millis(self.send_spacing_ms),
+            stale_retry: std::time::Duration::from_secs(
+                self.stale_retry_hours.saturating_mul(3600),
+            ),
+            pending_ttl_hours: self.pending_ttl_hours,
+        }
+    }
+
     /// True when the remote IP is allowed to call the API.
     #[allow(dead_code)]
     pub fn ip_allowed(&self, ip: IpAddr) -> bool {

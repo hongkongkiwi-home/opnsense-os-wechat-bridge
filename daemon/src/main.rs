@@ -19,10 +19,11 @@ mod store;
 /// Signed webhook dispatcher; `configured()`/Clone gain API consumers here.
 #[allow(dead_code)]
 mod webhook;
+/// Embedded single-file web UI (`/ui`).
+mod webui;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::Duration;
 
 use engine::Engine;
 use net::client::{HyperTls, Transport};
@@ -100,7 +101,7 @@ async fn serve(cfg: config::Config) -> i32 {
         Ok(Some(session)) => match Engine::new(
             &cfg.data_dir,
             &session,
-            engine_opts(&cfg),
+            cfg.engine_options(),
             transport.clone(),
             state.webhook.clone(),
         ) {
@@ -136,16 +137,6 @@ async fn serve(cfg: config::Config) -> i32 {
     state.remove_engine(false);
     log::info!("shutdown complete");
     0
-}
-
-/// Engine tunables from the rendered config (zero spacing only in tests).
-fn engine_opts(cfg: &config::Config) -> engine::EngineOptions {
-    engine::EngineOptions {
-        auto_flush: cfg.auto_flush,
-        send_spacing: Duration::from_millis(cfg.send_spacing_ms),
-        stale_retry: Duration::from_secs(cfg.stale_retry_hours.saturating_mul(3600)),
-        pending_ttl_hours: cfg.pending_ttl_hours,
-    }
 }
 
 async fn shutdown_signal(state: api::SharedState) {

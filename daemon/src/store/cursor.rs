@@ -64,6 +64,16 @@ impl CursorStore {
             .clone()
     }
 
+    /// Last cursor persistence time (§status `last_poll_at`; the cursor is
+    /// written through on every poll that changes the buf).
+    #[allow(dead_code)] // task 3.2 status endpoint
+    pub fn updated_at(&self) -> Option<u64> {
+        let bytes = read_optional(&cursor_path(&self.data_dir)).ok()??;
+        serde_json::from_slice::<CursorState>(&bytes)
+            .ok()
+            .map(|s| s.updated_at)
+    }
+
     /// Persist `new_buf` only when it differs from the current cursor
     /// (§getupdates cursor rule). Returns true when it was persisted.
     pub fn update_if_changed(&self, new_buf: &str) -> std::io::Result<bool> {
