@@ -27,6 +27,9 @@ const TIMEOUT_SLACK_MS: u64 = 2_000;
 pub const RETRY_DELAY: Duration = Duration::from_secs(2);
 pub const BACKOFF_DELAY: Duration = Duration::from_secs(30);
 pub const MAX_CONSECUTIVE_FAILURES: u32 = 3;
+/// Failed rounds before the poller flags `Unreachable` (wx-bot alerts.ts;
+/// ~10 rounds ≈ 30–60 s of ladder backoff).
+pub const UNREACHABLE_AFTER_FAILURES: u32 = 10;
 
 /// Fan-out events from the poll loop.
 #[derive(Debug)]
@@ -39,6 +42,13 @@ pub enum PollEvent {
     /// `-14`: the session is gone; the engine emits `session.expired` and
     /// the poller pauses (stale_retry) or stops (restart on re-login).
     SessionExpired,
+    /// Repeated getupdates transport failures crossed the threshold
+    /// (wx-bot `ilink_unreachable`, packages/core/src/alerts.ts) — emitted
+    /// once per streak.
+    Unreachable,
+    /// First successful round after [`PollEvent::Unreachable`] (wx-bot
+    /// `recovered`).
+    Recovered,
 }
 
 /// Upstream redelivers messages (§getupdates): drop by message_id against a
@@ -101,6 +111,12 @@ pub struct Poller {
     pub dedupe: DedupeSet,
     /// Adopted long-poll window (ms), server-suggested or default.
     longpoll_ms: u64,
+    /// Total failed rounds since the last success (unlike the ladder's
+    /// streak, never reset by it).
+    failures_since_success: u32,
+    /// Set when [`PollEvent::Unreachable`] fired; the next success sends
+    /// [`PollEvent::Recovered`] and clears it.
+    flagged_unreachable: bool,
 }
 
 impl Poller {
@@ -124,6 +140,8 @@ impl Poller {
             empty_round_delay: Duration::from_millis(50),
             dedupe: DedupeSet::new(500),
             longpoll_ms: DEFAULT_LONGPOLL_MS,
+            failures_since_success: 0,
+            flagged_unreachable: false,
         }
     }
 
@@ -186,6 +204,7 @@ impl Poller {
                     // A timed-out long poll kept the cursor (§getupdates);
                     // climb the ladder like any other failure.
                     log::debug!("getupdates client timeout; keeping cursor");
+                    self.note_failure();
                     if !self.ladder(&mut consecutive_failures).await {
                         return;
                     }
@@ -202,6 +221,7 @@ impl Poller {
                 }
                 Err(e) => {
                     log::warn!("getupdates failed: {e}");
+                    self.note_failure();
                     if !self.ladder(&mut consecutive_failures).await {
                         return;
                     }
@@ -226,6 +246,7 @@ impl Poller {
                     }
                 } else {
                     log::warn!("getupdates error: {err}");
+                    self.note_failure();
                     if !self.ladder(&mut consecutive_failures).await {
                         return;
                     }
@@ -233,6 +254,7 @@ impl Poller {
                 continue;
             }
 
+            self.note_success();
             consecutive_failures = 0;
             // Adopt the server-suggested long-poll window for the next round.
             if let Some(ms) = resp.longpolling_timeout_ms.filter(|ms| *ms > 0) {
@@ -310,6 +332,33 @@ impl Poller {
             *consecutive_failures = 0;
         }
         awake
+    }
+
+    /// Total-failure counter for the unreachable/recovered alert pair
+    /// (wx-bot alerts.ts). Emits `Unreachable` once per streak after
+    /// UNREACHABLE_AFTER_FAILURES failed rounds.
+    fn note_failure(&mut self) {
+        self.failures_since_success += 1;
+        if self.failures_since_success >= UNREACHABLE_AFTER_FAILURES
+            && !self.flagged_unreachable
+        {
+            self.flagged_unreachable = true;
+            log::warn!(
+                "getupdates unreachable after {0} failed rounds",
+                self.failures_since_success
+            );
+            let _ = self.events.send(PollEvent::Unreachable);
+        }
+    }
+
+    /// First success after an `Unreachable` flag emits `Recovered`.
+    fn note_success(&mut self) {
+        self.failures_since_success = 0;
+        if self.flagged_unreachable {
+            self.flagged_unreachable = false;
+            log::info!("getupdates recovered");
+            let _ = self.events.send(PollEvent::Recovered);
+        }
     }
 }
 
@@ -535,6 +584,46 @@ mod tests {
         shutdown_tx.send(true).unwrap();
     }
 
+    #[test]
+    fn unreachable_and_recovered_fire_once_per_streak() {
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let dir = tempdir("alert-pair");
+        let t = Arc::new(FakeTransport::new_looping(vec![]));
+        let mut poller = Poller::new(
+            t.clone(),
+            IlinkHeaders {
+                base_url: BASE.into(),
+                token: Some("tok".into()),
+                channel_version: crate::net::headers::CHANNEL_VERSION.into(),
+            },
+            Arc::new(CursorStore::load(&dir).unwrap()),
+            tx,
+            shutdown_rx,
+            Duration::from_secs(1),
+        );
+        for _ in 0..UNREACHABLE_AFTER_FAILURES {
+            poller.note_failure();
+        }
+        assert!(matches!(rx.try_recv(), Ok(PollEvent::Unreachable)));
+        assert!(rx.try_recv().is_err(), "Unreachable fires once per streak");
+        poller.note_success();
+        assert!(matches!(rx.try_recv(), Ok(PollEvent::Recovered)));
+        assert!(rx.try_recv().is_err());
+        // A fresh streak fires again; a success mid-streak never does.
+        for _ in 0..(UNREACHABLE_AFTER_FAILURES - 1) {
+            poller.note_failure();
+        }
+        assert!(rx.try_recv().is_err(), "no early fire below the threshold");
+        poller.note_success();
+        assert!(rx.try_recv().is_err(), "success without flag sends nothing");
+        for _ in 0..UNREACHABLE_AFTER_FAILURES {
+            poller.note_failure();
+        }
+        assert!(matches!(rx.try_recv(), Ok(PollEvent::Unreachable)));
+        let _ = shutdown_tx.send(true);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
     #[tokio::test]
     async fn stale_session_emits_event_then_pauses_or_stops() {
         // stale_retry = 30 ms: event fires, poller resumes probing.

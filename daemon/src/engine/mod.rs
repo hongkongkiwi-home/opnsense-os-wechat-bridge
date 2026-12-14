@@ -91,6 +91,11 @@ pub struct EngineOptions {
     pub flush_budget: usize,
     /// How often the engine loop runs the TTL sweeper (0 disables it).
     pub sweep_interval: Duration,
+    /// Session alerts go to this contact over the bot itself (wx-bot
+    /// alerts.ts: ilink_unreachable / session_expired / recovered).
+    /// `None` disables. Tokenless proactive send (hermes degraded mode);
+    /// bypasses the delivery gate and journal.
+    pub alert_to: Option<String>,
     /// Reply to `/help`, `/uid`, `/pull`, `/status` inbound text commands
     /// before the webhook fan-out (WECHAT_BUILTIN_COMMANDS, default off;
     /// §Task 4.3 — the fanned-out payload still carries is_command:true).
@@ -108,6 +113,7 @@ impl Default for EngineOptions {
             flush_budget: 20,
             sweep_interval: Duration::from_secs(600),
             builtin_commands: false,
+            alert_to: None,
         }
     }
 }
@@ -343,6 +349,45 @@ impl Engine {
         }
     }
 
+    /// Fire-and-forget session alert to `alert_to` (wx-bot alerts.ts:12-16):
+    /// tokenless proactive send (hermes degraded mode), bypassing the
+    /// delivery gate, journal and webhook fan-out — best-effort, failures
+    /// logged only. A `None` `alert_to` disables alerts entirely.
+    fn send_alert(self: &Arc<Self>, kind: &str, detail: &str) {
+        let Some(to) = self
+            .opts
+            .alert_to
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+        else {
+            return;
+        };
+        let text = format!("[wechat-bridge] {kind} — {detail}");
+        let transport = self.transport.clone();
+        let headers = self.headers.clone();
+        let client_id = crate::ilink::send::new_client_id();
+        let kind = kind.to_string();
+        tokio::spawn(async move {
+            let outcome = crate::ilink::send::send_envelope(
+                &*transport,
+                &headers,
+                &to,
+                vec![crate::ilink::types::Item::text(&text)],
+                None,
+                &client_id,
+            )
+            .await;
+            match outcome {
+                crate::ilink::send::SendOutcome::Sent { .. } => {
+                    log::info!("alert '{kind}' delivered to {to}")
+                }
+                other => log::warn!("alert '{kind}' not confirmed: {other:?}"),
+            }
+        });
+    }
+
     /// One TTL sweep pass; fans a delivery event out only when entries
     /// were discarded.
     fn run_sweep(&self) {
@@ -378,6 +423,14 @@ impl Engine {
                 }
             }
             PollEvent::SessionExpired => self.handle_session_expired(),
+            PollEvent::Unreachable => {
+                log::warn!("poller flagged unreachable; sending bot alert");
+                self.send_alert("bridge unreachable", "getupdates keeps failing — the bot may be offline");
+            }
+            PollEvent::Recovered => {
+                log::info!("poller recovered; sending bot alert");
+                self.send_alert("bridge recovered", "getupdates is answering again");
+            }
         }
     }
 
@@ -568,8 +621,12 @@ impl Engine {
         );
     }
 
-    fn handle_session_expired(&self) {
+    fn handle_session_expired(self: &Arc<Self>) {
         log::warn!("session expired (-14); fanning out session.expired");
+        self.send_alert(
+            "session expired",
+            "iLink ret=-14 — scan a new QR code to re-login",
+        );
         *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = Some((
             unix_now(),
             "session expired (iLink ret=-14); scan a new QR code to re-login".into(),
@@ -1220,6 +1277,46 @@ mod tests {
         // notifystop on unwind.
         let _ = shutdown_tx.send(true);
         let _ = run_task.await;
+        let _ = std::fs::remove_dir_all(&fx.dir);
+    }
+
+    #[tokio::test]
+    async fn session_alert_goes_to_alert_to_when_enabled() {
+        let opts = EngineOptions {
+            alert_to: Some("filehelper".into()),
+            send_spacing: Duration::ZERO,
+            ..Default::default()
+        };
+        let fx = fixture_opts("alert-on", opts, &[]);
+        fx.ilink.push(json_resp(serde_json::json!({"ret":0,"message_id": 42})));
+        fx.engine.handle_session_expired();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while fx.ilink.request_count() == 0 {
+            assert!(Instant::now() < deadline, "session alert never sent");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let body = fx.ilink.request(0).body_json();
+        assert_eq!(body["msg"]["to_user_id"], "filehelper");
+        let text = body["msg"]["item_list"][0]["text_item"]["text"]
+            .as_str()
+            .unwrap();
+        assert!(
+            text.starts_with("[wechat-bridge] session expired"),
+            "{text}"
+        );
+        let _ = std::fs::remove_dir_all(&fx.dir);
+    }
+
+    #[tokio::test]
+    async fn alerts_disabled_without_alert_to() {
+        let fx = fixture_with("alert-off", true, &[], Duration::from_secs(1));
+        fx.engine.handle_session_expired();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(
+            fx.ilink.request_count(),
+            0,
+            "no alert traffic when alert_to is unset"
+        );
         let _ = std::fs::remove_dir_all(&fx.dir);
     }
 

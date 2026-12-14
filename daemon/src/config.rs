@@ -43,6 +43,9 @@ pub struct Config {
     pub message_retention: usize,
     /// Handle /help /uid /pull /status from WeChat (WECHAT_BUILTIN_COMMANDS, default 0).
     pub builtin_commands: bool,
+    /// Session alerts go to this contact (WECHAT_ALERT_TO, default
+    /// "filehelper"; empty disables).
+    pub alert_to: String,
     /// iLink API base override (WECHAT_ILINK_BASE_URL).
     pub ilink_base_url: String,
     /// iLink CDN base override (WECHAT_ILINK_CDN_BASE_URL).
@@ -168,6 +171,7 @@ impl Config {
             send_spacing_ms,
             message_retention: message_retention.clamp(10, 100_000),
             builtin_commands: get("WECHAT_BUILTIN_COMMANDS", "0") == "1",
+            alert_to: get("WECHAT_ALERT_TO", "filehelper"),
             ilink_base_url: get("WECHAT_ILINK_BASE_URL", DEFAULT_ILINK_BASE_URL)
                 .trim_end_matches('/')
                 .to_string(),
@@ -232,6 +236,7 @@ impl Config {
             flush_budget: crate::engine::EngineOptions::default().flush_budget,
             sweep_interval: crate::engine::EngineOptions::default().sweep_interval,
             builtin_commands: self.builtin_commands,
+            alert_to: (!self.alert_to.trim().is_empty()).then(|| self.alert_to.trim().to_string()),
         }
     }
 
@@ -326,6 +331,7 @@ mod tests {
             send_spacing_ms: 300,
             message_retention: 100,
             builtin_commands: false,
+            alert_to: "filehelper".into(),
             ilink_base_url: DEFAULT_ILINK_BASE_URL.into(),
             ilink_cdn_base_url: DEFAULT_ILINK_CDN_BASE_URL.into(),
             pending_ttl_hours: 72,

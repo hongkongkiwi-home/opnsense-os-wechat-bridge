@@ -150,6 +150,7 @@ pub fn fast_engine_opts() -> crate::engine::EngineOptions {
         flush_budget: 20,
         sweep_interval: Duration::ZERO,
         builtin_commands: false,
+        alert_to: None,
     }
 }
 
