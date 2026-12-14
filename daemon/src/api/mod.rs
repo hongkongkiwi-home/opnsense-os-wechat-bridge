@@ -30,8 +30,10 @@ use crate::engine::Engine;
 use crate::net::client::Transport;
 use crate::webhook::WebhookDispatcher;
 
-#[cfg(test)]
-pub(crate) mod testutil;
+/// Test-only harness, compiled into the lib (not `#[cfg(test)]`) so
+/// integration tests in `tests/` can drive the real API through it.
+#[doc(hidden)]
+pub mod testutil;
 
 /// Aggregated daemon state shared by every handler. `engine`/`poll_ctl` are
 /// swapped on QR re-login / logout; everything else is fixed at startup.

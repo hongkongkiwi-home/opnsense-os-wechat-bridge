@@ -75,6 +75,10 @@ impl DedupeSet {
     pub fn len(&self) -> usize {
         self.seen.len()
     }
+
+    pub fn is_empty(&self) -> bool {
+        self.seen.is_empty()
+    }
 }
 
 /// Long-poll loop owner. Spawn `run` as a tokio task after QR login.

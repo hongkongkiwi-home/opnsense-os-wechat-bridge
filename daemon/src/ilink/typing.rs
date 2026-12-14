@@ -75,6 +75,10 @@ impl TypingCache {
     pub fn len(&self) -> usize {
         self.inner.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
+
+    pub fn is_empty(&self) -> bool {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+    }
 }
 
 impl Default for TypingCache {

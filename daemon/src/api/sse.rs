@@ -56,11 +56,18 @@ impl Hub {
             tx,
         }
     }
+}
 
+impl Default for Hub {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Hub {
     fn inner(&self) -> std::sync::MutexGuard<'_, HubInner> {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
-
     /// Point replay at the installed engine's journal.
     pub(crate) fn set_journal(&self, journal: Arc<Journal>) {
         self.inner().journal = Some(journal);

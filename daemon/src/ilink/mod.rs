@@ -66,5 +66,7 @@ pub(crate) async fn post_json<T: serde::de::DeserializeOwned>(
     Ok(serde_json::from_slice(&resp.body)?)
 }
 
-#[cfg(test)]
-pub(crate) mod testutil;
+/// Test-only harness, compiled into the lib (not `#[cfg(test)]`) so
+/// integration tests in `tests/` can drive scripted ilink transports.
+#[doc(hidden)]
+pub mod testutil;

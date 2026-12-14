@@ -2,36 +2,20 @@
 //!
 //! Config → state → engine (+poller) → axum server, all under one graceful
 //! shutdown. `wechatbridge-daemon ctl …` (configd `script_output`) is
-//! dispatched in Phase 3's cli module.
-
-mod api;
-mod cli;
-mod config;
-/// Engine internals still open to later phases (echo maps, sweeper wiring).
-#[allow(dead_code)]
-mod engine;
-/// Media upload/download pipeline wires into the API in Phase 3.
-#[allow(dead_code)]
-mod ilink;
-/// MCP server for downstream agents (Phase 3b): mounted into the API
-/// router when WECHAT_MCP_ENABLED=1.
-mod mcp;
-mod net;
-/// Session/cursor helpers consumed by the Phase 3 lifecycle endpoints.
-#[allow(dead_code)]
-mod store;
-/// Signed webhook dispatcher; `configured()`/Clone gain API consumers here.
-#[allow(dead_code)]
-mod webhook;
-/// Embedded single-file web UI (`/ui`).
-mod webui;
+//! dispatched in Phase 3's cli module. The modules live in the library
+//! target (`lib.rs`) so integration tests can drive the same API.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use engine::Engine;
-use net::client::{HyperTls, Transport};
-use webhook::{WebhookDispatcher, WEBHOOK_ATTEMPTS, WEBHOOK_BACKOFF_BASE};
+use wechatbridge_daemon::api;
+use wechatbridge_daemon::cli;
+use wechatbridge_daemon::config;
+use wechatbridge_daemon::engine::Engine;
+use wechatbridge_daemon::mcp;
+use wechatbridge_daemon::net::client::{HyperTls, Transport};
+use wechatbridge_daemon::store;
+use wechatbridge_daemon::webhook::{WebhookDispatcher, WEBHOOK_ATTEMPTS, WEBHOOK_BACKOFF_BASE};
 
 fn main() {
     // configd script_output contract: `ctl` never runs the daemon.
