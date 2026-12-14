@@ -10,6 +10,16 @@ OPNsense plugin + pure-Rust daemon (`wechatbridge-daemon`) that owns a WeChat
 Pure Rust — zero C dependencies (rustls + RustCrypto provider), mandatory for
 the FreeBSD cross-compile. See `docs/plan.md` for the full implementation plan.
 
+## Endpoint map
+
+| Scope | Routes | Auth |
+|---|---|---|
+| Canonical API | `/api/v1/*` — status, QR login, send, messages, contacts, delivery, events (SSE), webhooks, `ilink/apps` facade credentials | API token (`Bearer`/`X-Api-Token`/`?token=`) + CIDR |
+| yuuouu compat | `/api/*` | API token; `GET /api/status` open, as upstream |
+| iLink facade | `/ilink/bot/getupdates`, `/ilink/bot/sendmessage`, `/ilink/bot/getconfig`, `/ilink/bot/sendtyping`, `/ilink/bot/getuploadurl`, `/ilink/*/notifystart|stop`, `/ilink/bot/get_bot_qrcode(+status)` — see `docs/facade.md` | Facade app token or API token |
+| MCP | `POST /mcp` (`WECHAT_MCP_ENABLED=1`) | MCP token |
+| Unauthenticated | `/healthz`, `/ui`, `/media/*` | — |
+
 ```sh
 sh scripts/build-freebsd.sh   # dist/wechatbridge-daemon-freebsd-amd64
 sh scripts/build-pkg.sh       # staged FreeBSD package
