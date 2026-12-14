@@ -5,6 +5,7 @@
 //! dispatched in Phase 3's cli module.
 
 mod api;
+mod cli;
 mod config;
 /// Engine internals still open to later phases (echo maps, sweeper wiring).
 #[allow(dead_code)]
@@ -35,6 +36,11 @@ use net::client::{HyperTls, Transport};
 use webhook::{WebhookDispatcher, WEBHOOK_ATTEMPTS, WEBHOOK_BACKOFF_BASE};
 
 fn main() {
+    // configd script_output contract: `ctl` never runs the daemon.
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() >= 2 && args[1] == "ctl" {
+        std::process::exit(cli::run_ctl(&args[2..]));
+    }
     let code = run_daemon();
     if code != 0 {
         std::process::exit(code);

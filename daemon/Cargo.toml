@@ -33,6 +33,7 @@ ecb = { version = "0.1", features = ["alloc"] }
 base64 = "0.22"
 uuid = { version = "1", features = ["v4"] }
 percent-encoding = "2"
+quick-xml = { version = "0.37", features = ["serialize"] }
 
 [dev-dependencies]
 # `util` feature for ServiceExt::oneshot in router tests (mcp/ and api/).
