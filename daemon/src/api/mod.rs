@@ -12,6 +12,7 @@ pub mod qr;
 pub mod send;
 pub mod sse;
 pub mod status;
+pub mod webhooks;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -156,6 +157,7 @@ pub fn router(state: SharedState) -> Router {
         .route("/contacts", get(messages::contacts))
         .route("/delivery", get(messages::delivery))
         .route("/events", get(events::events))
+        .route("/webhook/test", post(webhooks::webhook_test))
         // Unknown /api/v1 paths still answer with the JSON envelope — and
         // keep the router non-empty so the auth layer actually runs.
         .fallback(|| async { err_resp(StatusCode::NOT_FOUND, "not found") })

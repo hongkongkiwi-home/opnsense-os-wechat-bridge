@@ -38,10 +38,19 @@ pub async fn serve(State(state): State<SharedState>, Path(file): Path<String>) -
             .into_response();
     }
     let path = state.cfg.data_dir.join("media").join(&file);
-    // Belt and braces: the canonical path must stay inside the media dir.
+    // Belt and braces: the canonical path must stay inside the media dir
+    // (both sides canonicalized — temp dirs are often under symlinks).
+    let media_dir = state.cfg.data_dir.join("media");
+    let canonical_base = path
+        .parent()
+        .and_then(|p| {
+            // The file may not exist yet; canonicalize its directory chain.
+            p.canonicalize().ok().or_else(|| media_dir.canonicalize().ok())
+        })
+        .unwrap_or_else(|| media_dir.clone());
     if !path
         .canonicalize()
-        .map(|p| p.starts_with(state.cfg.data_dir.join("media")))
+        .map(|p| p.starts_with(&canonical_base))
         .unwrap_or(false)
     {
         return (

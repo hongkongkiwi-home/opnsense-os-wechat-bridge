@@ -21,12 +21,21 @@ use crate::net::client::Transport;
 use crate::net::headers::{IlinkHeaders, CHANNEL_VERSION};
 use crate::store::contacts::ContactStore;
 use crate::store::cursor::CursorStore;
-use crate::store::journal::Journal;
+use crate::store::journal::{Journal, JournalEntry};
 use crate::store::pending::PendingStore;
 use crate::store::session::Session;
 use crate::store::unix_now;
 use crate::webhook::WebhookDispatcher;
 use delivery::OutboundGate;
+
+fn kind_word(kind: crate::ilink::media::MediaKind) -> &'static str {
+    match kind {
+        crate::ilink::media::MediaKind::Image => "image",
+        crate::ilink::media::MediaKind::Video => "video",
+        crate::ilink::media::MediaKind::Voice => "voice",
+        crate::ilink::media::MediaKind::File => "file",
+    }
+}
 
 /// Bus events (§Canonical API SSE list); webhook alert names match.
 #[derive(Debug, Clone)]
@@ -107,6 +116,8 @@ pub struct Engine {
     /// The login credential this engine was built around (§status fields,
     /// CDN base for media, re-login refresh).
     pub session: Session,
+    /// Data dir (stores + the media/ download directory).
+    pub data_dir: std::path::PathBuf,
     /// Last anomaly surfaced to /api/v1/status `last_error` (set on session
     /// expiry (-14); None otherwise). (ts, message).
     last_error: Mutex<Option<(u64, String)>>,
@@ -165,6 +176,7 @@ impl Engine {
             account_id: session.account_id.clone(),
             opts,
             session: session.clone(),
+            data_dir: data_dir.to_path_buf(),
             last_error: Mutex::new(None),
             transport,
             headers,
@@ -326,8 +338,10 @@ impl Engine {
             text: parsed.text.clone(),
             msg_type: parsed.msg_type,
         });
-        // §Canonical webhook payload (media gains its {path,mime,size}
-        // shape when Phase 3 serves downloaded files).
+        // §Canonical webhook payload (§Task 3.5): media is populated from
+        // the downloaded file when the fetch succeeds; failures degrade to
+        // media:null with a logged warning (the message still fans out).
+        let media_meta = self.persist_inbound_media(&entry).await;
         self.webhook.emit_user(
             "message.received",
             &from,
@@ -342,7 +356,7 @@ impl Engine {
                 "msg_type": parsed.msg_type,
                 "message_id": m.message_id.as_ref().map(|id| id.0),
                 "reference": parsed.quote,
-                "media": parsed.media,
+                "media": media_meta,
                 "timestamp": entry.ts,
                 "is_command": parsed
                     .text
@@ -443,6 +457,70 @@ impl Engine {
                 "timestamp": unix_now(),
             }),
         );
+    }
+
+    /// Download (and decrypt) an inbound medium to `<data_dir>/media/<seq>-<name>`
+    /// and return the §API webhook shape `{path,mime,size}`. Failures log a
+    /// warning and return None — media problems never block fan-out.
+    async fn persist_inbound_media(&self, entry: &JournalEntry) -> Option<serde_json::Value> {
+        let media_json = entry.parsed.media.as_ref()?;
+        let item: crate::ilink::types::Item = match serde_json::from_value(media_json.clone()) {
+            Ok(item) => item,
+            Err(e) => {
+                log::warn!("inbound media item unparsable (seq {}): {e}", entry.seq);
+                return None;
+            }
+        };
+        let (kind, ext) = match crate::ilink::media::item_kind(&item) {
+            Some(k) => k,
+            None => return None, // text-only message
+        };
+        let param = match crate::ilink::media::item_media_param(&item) {
+            Some(p) => p,
+            None => {
+                log::warn!("inbound media (seq {}) has no download source", entry.seq);
+                return None;
+            }
+        };
+        let key = crate::ilink::media::item_key(&item);
+        let data = match crate::ilink::media::download_media(
+            &*self.transport,
+            &self.session.cdn_base_url,
+            &param,
+            key.as_ref(),
+            crate::ilink::media::download_timeout(kind),
+        )
+        .await
+        {
+            Ok(data) => data,
+            Err(e) => {
+                log::warn!(
+                    "inbound media download failed (seq {}, kind {kind:?}): {e}",
+                    entry.seq
+                );
+                return None;
+            }
+        };
+        let base = crate::ilink::media::safe_file_name(
+            item.file_item.as_ref().and_then(|f| f.file_name.as_deref()),
+        )
+        .unwrap_or_else(|| format!("{}.{}", kind_word(kind), ext));
+        let name = format!("{}-{}", entry.seq, base);
+        let dir = self.data_dir.join("media");
+        if let Err(e) = crate::store::ensure_dir(&dir) {
+            log::error!("cannot create media dir {}: {e}", dir.display());
+            return None;
+        }
+        let path = dir.join(&name);
+        if let Err(e) = std::fs::write(&path, &data) {
+            log::error!("cannot write media file {}: {e}", path.display());
+            return None;
+        }
+        Some(serde_json::json!({
+            "path": format!("/media/{name}"),
+            "mime": crate::ilink::media::media_mime(kind),
+            "size": data.len(),
+        }))
     }
 
     /// Alert: a QR login confirmed and the session persisted. The QR flow
