@@ -33,28 +33,31 @@ pub struct MessagesQuery {
 /// the pull-consumer cursor (entries strictly AFTER the last seen seq,
 /// oldest first, at-least-once); `before_seq` pages history newest-first;
 /// without either it returns the latest `limit` entries newest-first.
-pub async fn messages(
-    State(state): State<SharedState>,
-    Query(q): Query<MessagesQuery>,
-) -> Response {
+/// Core shared with the MCP `get_messages` tool.
+pub(crate) async fn messages_payload(
+    state: &SharedState,
+    before_seq: Option<u64>,
+    after_seq: Option<u64>,
+    limit_raw: usize,
+) -> Result<Value, (StatusCode, String)> {
     let Some(engine) = state.engine() else {
-        return err_resp(StatusCode::SERVICE_UNAVAILABLE, "not logged in");
+        return Err((StatusCode::SERVICE_UNAVAILABLE, "not logged in".into()));
     };
-    if q.before_seq.is_some() && q.after_seq.is_some() {
-        return err_resp(
+    if before_seq.is_some() && after_seq.is_some() {
+        return Err((
             StatusCode::BAD_REQUEST,
-            "use either before_seq or after_seq, not both",
-        );
+            "use either before_seq or after_seq, not both".into(),
+        ));
     }
-    let limit = q.limit.clamp(1, 1000);
-    let (entries, has_more) = if let Some(after) = q.after_seq {
+    let limit = limit_raw.clamp(1, 1000);
+    let (entries, has_more) = if let Some(after) = after_seq {
         let entries = engine
             .journal
             .read_range(after + 1, limit + 1)
             .unwrap_or_default();
         let has_more = entries.len() > limit;
         (entries.into_iter().take(limit).collect(), has_more)
-    } else if let Some(before) = q.before_seq {
+    } else if let Some(before) = before_seq {
         // Window [before-limit, before): read enough, keep seq < before,
         // newest first.
         let from = before.saturating_sub(limit as u64);
@@ -85,12 +88,21 @@ pub async fn messages(
         (page, has_more)
     };
     let messages: Vec<Value> = entries.iter().map(entry_json).collect();
-    Json(json!({
+    Ok(json!({
         "ok": true,
         "messages": messages,
         "has_more": has_more,
     }))
-    .into_response()
+}
+
+pub async fn messages(
+    State(state): State<SharedState>,
+    Query(q): Query<MessagesQuery>,
+) -> Response {
+    match messages_payload(&state, q.before_seq, q.after_seq, q.limit).await {
+        Ok(v) => Json(v).into_response(),
+        Err((status, msg)) => err_resp(status, msg),
+    }
 }
 
 /// One journal entry in the §API shape (parsed projection + seq/ts +
@@ -120,9 +132,10 @@ fn entry_json(entry: &JournalEntry) -> Value {
 
 /// GET /api/v1/contacts — learned contacts + proactive-send readiness.
 /// `last_context_token` is intentionally NOT exposed.
-pub async fn contacts(State(state): State<SharedState>) -> Response {
+/// Core shared with the MCP `list_contacts` tool.
+pub(crate) fn contacts_payload(state: &SharedState) -> Result<Value, (StatusCode, String)> {
     let Some(engine) = state.engine() else {
-        return err_resp(StatusCode::SERVICE_UNAVAILABLE, "not logged in");
+        return Err((StatusCode::SERVICE_UNAVAILABLE, "not logged in".into()));
     };
     let list: Vec<Value> = engine
         .contacts
@@ -130,11 +143,17 @@ pub async fn contacts(State(state): State<SharedState>) -> Response {
         .into_iter()
         .map(|(user_id, c)| contact_json(&engine, &user_id, &c))
         .collect();
-    Json(json!({
+    Ok(json!({
         "ok": true,
         "contacts": list,
     }))
-    .into_response()
+}
+
+pub async fn contacts(State(state): State<SharedState>) -> Response {
+    match contacts_payload(&state) {
+        Ok(v) => Json(v).into_response(),
+        Err((status, msg)) => err_resp(status, msg),
+    }
 }
 
 fn contact_json(engine: &crate::engine::Engine, user_id: &str, c: &Contact) -> Value {
@@ -154,22 +173,32 @@ fn contact_json(engine: &crate::engine::Engine, user_id: &str, c: &Contact) -> V
 
 /// GET /api/v1/delivery?id= — the delivery state machine's current stage
 /// (direct/accepted_unconfirmed/buffered/pulled/uncertain/discarded/failed).
+/// Core shared with the MCP `get_delivery` tool.
+pub(crate) fn delivery_payload(
+    state: &SharedState,
+    id: &str,
+) -> Result<Value, (StatusCode, String)> {
+    let Some(engine) = state.engine() else {
+        return Err((StatusCode::SERVICE_UNAVAILABLE, "not logged in".into()));
+    };
+    match engine.gate.stage_of(id) {
+        Some(stage) => Ok(json!({
+            "ok": true,
+            "id": id,
+            "delivery_stage": stage_code(&stage),
+            "stage": stage_detail(&stage),
+        })),
+        None => Err((StatusCode::NOT_FOUND, "unknown delivery id".into())),
+    }
+}
+
 pub async fn delivery(
     State(state): State<SharedState>,
     Query(q): Query<DeliveryQuery>,
 ) -> Response {
-    let Some(engine) = state.engine() else {
-        return err_resp(StatusCode::SERVICE_UNAVAILABLE, "not logged in");
-    };
-    match engine.gate.stage_of(&q.id) {
-        Some(stage) => Json(json!({
-            "ok": true,
-            "id": q.id,
-            "delivery_stage": stage_code(&stage),
-            "stage": stage_detail(&stage),
-        }))
-        .into_response(),
-        None => err_resp(StatusCode::NOT_FOUND, "unknown delivery id"),
+    match delivery_payload(&state, &q.id) {
+        Ok(v) => Json(v).into_response(),
+        Err((status, msg)) => err_resp(status, msg),
     }
 }
 

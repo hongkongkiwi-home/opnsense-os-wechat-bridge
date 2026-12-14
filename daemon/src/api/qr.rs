@@ -48,6 +48,11 @@ pub struct QrStatusQuery {
 }
 
 pub async fn start(State(state): State<SharedState>) -> Response {
+    qr_start_core(&state).await
+}
+
+/// QR start core (shared with the MCP `qr_login_start` tool).
+pub(crate) async fn qr_start_core(state: &SharedState) -> Response {
     let login = match QrLogin::start(&*state.transport, &state.cfg.ilink_base_url).await {
         Ok(l) => l,
         Err(e) => return err_resp(StatusCode::BAD_GATEWAY, e),
@@ -92,7 +97,12 @@ pub async fn verify(
 
 /// One `get_qrcode_status` round for the given login; on confirmation the
 /// session persists and a new engine takes over the poll loop.
-async fn poll_step(state: SharedState, login_id: String, verify_code: Option<String>) -> Response {
+/// Shared with the MCP `qr_login_status`/`qr_login_verify` tools.
+pub(crate) async fn poll_step(
+    state: SharedState,
+    login_id: String,
+    verify_code: Option<String>,
+) -> Response {
     // Take the entry out (single-flight per login: a concurrent poll of the
     // same id 404s until this round finishes), so no state lock is held
     // across the network round trip.
@@ -217,6 +227,11 @@ async fn finalize_login(state: &SharedState, creds: &Credentials) -> Result<(), 
 }
 
 pub async fn logout(State(state): State<SharedState>) -> Response {
+    logout_core(&state).await
+}
+
+/// Logout core (shared with the MCP `logout` tool).
+pub(crate) async fn logout_core(state: &SharedState) -> Response {
     state.remove_engine(true);
     if let Err(e) = delete_session(&state.cfg.data_dir) {
         return err_resp(StatusCode::INTERNAL_SERVER_ERROR, format!("logout failed: {e}"));

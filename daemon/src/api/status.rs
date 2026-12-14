@@ -10,6 +10,11 @@ use crate::store::unix_now;
 use super::SharedState;
 
 pub async fn status(State(state): State<SharedState>) -> Response {
+    Json(status_payload(&state)).into_response()
+}
+
+/// The §status payload (shared with the MCP `bridge_status` tool).
+pub(crate) fn status_payload(state: &SharedState) -> Value {
     let engine = state.engine();
     let (account_id, user_id, base_url, contacts, pending_total, session_age_s, last_poll_at, last_error) =
         match &engine {
@@ -40,7 +45,7 @@ pub async fn status(State(state): State<SharedState>) -> Response {
                 Value::Null,
             ),
         };
-    Json(json!({
+    json!({
         "ok": true,
         "logged_in": engine.is_some(),
         "account_id": account_id,
@@ -54,6 +59,5 @@ pub async fn status(State(state): State<SharedState>) -> Response {
         "session_age_s": session_age_s,
         "last_poll_at": last_poll_at,
         "last_error": last_error,
-    }))
-    .into_response()
+    })
 }

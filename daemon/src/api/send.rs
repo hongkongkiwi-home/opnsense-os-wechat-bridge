@@ -161,6 +161,11 @@ pub(crate) fn map_send_response(resp: SendResponse) -> Response {
 
 /// POST /api/v1/send — single target or comma list (multicast → results[]).
 pub async fn send(State(state): State<SharedState>, Json(body): Json<SendBody>) -> Response {
+    send_text_core(&state, body).await
+}
+
+/// Send core (shared with the MCP `send_text` tool).
+pub(crate) async fn send_text_core(state: &SharedState, body: SendBody) -> Response {
     let Some(engine) = state.engine() else {
         return err_resp(StatusCode::SERVICE_UNAVAILABLE, "not logged in");
     };
@@ -285,6 +290,19 @@ pub async fn send_media(
             return err_resp(StatusCode::NOT_FOUND, format!("no media kind '{other}'"));
         }
     };
+    let payload = match body.0 {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    send_media_core(&state, kind, payload).await
+}
+
+/// Media send core (shared with the MCP `send_media` tool).
+pub(crate) async fn send_media_core(
+    state: &SharedState,
+    kind: MediaKind,
+    payload: MediaPayload,
+) -> Response {
     let Some(engine) = state.engine() else {
         return err_resp(StatusCode::SERVICE_UNAVAILABLE, "not logged in");
     };
@@ -292,10 +310,6 @@ pub async fn send_media(
         MediaKind::Image => IMAGE_MAX_BYTES,
         MediaKind::Video => VIDEO_MAX_BYTES,
         MediaKind::File | MediaKind::Voice => FILE_MAX_BYTES,
-    };
-    let payload = match body.0 {
-        Ok(p) => p,
-        Err(resp) => return resp,
     };
     if payload.data.len() > cap {
         return err_resp(
@@ -364,13 +378,13 @@ fn kind_word(kind: MediaKind) -> &'static str {
 pub struct MediaBody(Result<MediaPayload, Response>);
 
 /// The normalized body fields.
-struct MediaPayload {
-    to: String,
-    data: Vec<u8>,
-    file_name: Option<String>,
-    text: Option<String>,
-    request_id: Option<String>,
-    allow_buffer: bool,
+pub(crate) struct MediaPayload {
+    pub(crate) to: String,
+    pub(crate) data: Vec<u8>,
+    pub(crate) file_name: Option<String>,
+    pub(crate) text: Option<String>,
+    pub(crate) request_id: Option<String>,
+    pub(crate) allow_buffer: bool,
 }
 
 impl<S: Send + Sync> FromRequest<S> for MediaBody {
@@ -560,6 +574,11 @@ pub struct TypingBody {
 
 /// POST /api/v1/typing — best-effort indicator (failures surface, no retry).
 pub async fn typing(State(state): State<SharedState>, Json(body): Json<TypingBody>) -> Response {
+    typing_core(&state, body).await
+}
+
+/// Typing core (shared with the MCP `send_typing` tool).
+pub(crate) async fn typing_core(state: &SharedState, body: TypingBody) -> Response {
     let Some(engine) = state.engine() else {
         return err_resp(StatusCode::SERVICE_UNAVAILABLE, "not logged in");
     };
@@ -608,7 +627,12 @@ pub struct PullBody {
 
 /// POST /api/v1/pull — flush one contact's buffered queue now; every flushed
 /// message reports its per-entry delivery stage (§Delivery).
+/// Core shared with the MCP `flush_pending` tool.
 pub async fn pull(State(state): State<SharedState>, Json(body): Json<PullBody>) -> Response {
+    pull_core(&state, body).await
+}
+
+pub(crate) async fn pull_core(state: &SharedState, body: PullBody) -> Response {
     let Some(engine) = state.engine() else {
         return err_resp(StatusCode::SERVICE_UNAVAILABLE, "not logged in");
     };

@@ -13,6 +13,9 @@ mod engine;
 /// Media upload/download pipeline wires into the API in Phase 3.
 #[allow(dead_code)]
 mod ilink;
+/// MCP server for downstream agents (Phase 3b): mounted into the API
+/// router when WECHAT_MCP_ENABLED=1.
+mod mcp;
 mod net;
 /// Session/cursor helpers consumed by the Phase 3 lifecycle endpoints.
 #[allow(dead_code)]
@@ -20,11 +23,6 @@ mod store;
 /// Signed webhook dispatcher; `configured()`/Clone gain API consumers here.
 #[allow(dead_code)]
 mod webhook;
-/// MCP server for downstream agents (Phase 3b). The permission-gated
-/// router mounts into the Phase 3 API router; tools call the same engine
-/// capabilities the REST API exposes.
-#[allow(dead_code)]
-mod mcp;
 /// Embedded single-file web UI (`/ui`).
 mod webui;
 
@@ -105,6 +103,22 @@ async fn serve(cfg: config::Config) -> i32 {
         transport.clone(),
         webhook,
     ));
+
+    // MCP server (Phase 3b): own token/preset/CIDR, mounted into the router
+    // only when enabled. A bad preset is a config error: fail loud. The
+    // context wraps this state (Arc<AppState>), hence the double Arc.
+    if cfg.mcp_enabled {
+        match mcp::McpState::from_config(&cfg, Arc::new(state.clone())) {
+            Ok(mcp_state) => {
+                let _ = state.mcp.set(mcp_state);
+                log::info!("mcp endpoint enabled at POST /mcp");
+            }
+            Err(e) => {
+                log::error!("mcp configuration error: {e}");
+                return 2;
+            }
+        }
+    }
 
     // A persisted session resumes the poll loop immediately; without one the
     // API serves status + QR login until a session is confirmed.

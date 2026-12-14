@@ -22,6 +22,7 @@
 //! and merge this router into the API router — the CIDR check reads the
 //! peer address from `ConnectInfo`.
 
+pub mod context;
 pub mod perm;
 pub mod tools;
 

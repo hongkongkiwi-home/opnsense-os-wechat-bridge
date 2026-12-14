@@ -52,6 +52,9 @@ pub struct AppState {
     poll_ctl: Mutex<Option<watch::Sender<bool>>>,
     /// In-flight QR logins keyed by login_id (§Task 3.2).
     pub qr: Mutex<HashMap<String, qr::QrEntry>>,
+    /// MCP server state (Phase 3b), set by main when `WECHAT_MCP_ENABLED=1`.
+    /// Kept in a OnceLock because McpState holds an Arc back to this state.
+    pub mcp: std::sync::OnceLock<crate::mcp::McpState<SharedState>>,
     /// SSE hub: ring + live fan-out for `/api/v1/events`.
     pub sse: sse::Hub,
 }
@@ -81,6 +84,7 @@ impl AppState {
             engine: Mutex::new(None),
             poll_ctl: Mutex::new(None),
             qr: qr::qr_map(),
+            mcp: std::sync::OnceLock::new(),
             sse: sse::Hub::new(),
         }
     }
@@ -139,8 +143,10 @@ pub(crate) fn err_resp(status: StatusCode, error: impl std::fmt::Display) -> Res
     (status, Json(err_body(error))).into_response()
 }
 
-/// Router: `/healthz`, `/ui`, `/media/*` and the whole `/api/v1` scope.
-/// CIDR applies to every route; the token check only to `/api/v1`.
+/// Router: `/healthz`, `/ui`, `/media/*`, the whole `/api/v1` scope and —
+/// when MCP is enabled — the permission-gated `POST /mcp` endpoint, which
+/// brings its own token + CIDR gate (a separate secret from the REST API)
+/// and therefore mounts OUTSIDE the global CIDR layer.
 pub fn router(state: SharedState) -> Router {
     let api = Router::new()
         .route("/status", get(status::status))
@@ -165,7 +171,7 @@ pub fn router(state: SharedState) -> Router {
             state.clone(),
             auth::auth,
         ));
-    Router::new()
+    let core = Router::new()
         .route("/healthz", get(healthz))
         .route("/media/{*file}", get(media::serve))
         .route("/ui", get(webui_page))
@@ -175,7 +181,11 @@ pub fn router(state: SharedState) -> Router {
             state.clone(),
             auth::cidr_check,
         ))
-        .with_state(state)
+        .with_state(state.clone());
+    match state.mcp.get() {
+        Some(mcp) => core.merge(crate::mcp::router(mcp.clone())),
+        None => core,
+    }
 }
 
 async fn webui_page() -> Response {

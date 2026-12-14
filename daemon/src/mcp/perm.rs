@@ -79,6 +79,8 @@ impl Permissions {
         all().iter().filter(|t| self.allows(t.name)).collect()
     }
 
+    /// How many tools the active permission set exposes.
+    #[allow(dead_code)] // surfaced by configd status in a later phase
     pub fn tool_count(&self) -> usize {
         self.allowed.len()
     }
