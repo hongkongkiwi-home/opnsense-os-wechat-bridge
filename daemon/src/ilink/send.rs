@@ -101,7 +101,7 @@ pub async fn send_text(
     }
 }
 
-/// Send one chunk. Implements §sendmessage: success requires message_id;
+/// Send one text chunk. Implements §sendmessage: success requires message_id;
 /// stale-session (-14, -2 stale variants, or a "prepare failed" errmsg even
 /// with code == 0) retries once without context_token (same client_id);
 /// timeouts are Uncertain with no retry.
@@ -113,6 +113,20 @@ pub async fn send_chunk(
     ctx: Option<&str>,
     client_id: &str,
 ) -> SendOutcome {
+    send_envelope(t, headers, to, vec![Item::text(text)], ctx, client_id).await
+}
+
+/// Send one envelope with caller-built items (text today, media via
+/// `media::outbound_item` later). Same §sendmessage semantics as
+/// [`send_chunk`], which delegates here.
+pub async fn send_envelope(
+    t: &dyn Transport,
+    headers: &IlinkHeaders,
+    to: &str,
+    items: Vec<Item>,
+    ctx: Option<&str>,
+    client_id: &str,
+) -> SendOutcome {
     let mut current_ctx = ctx;
     for attempt in 0..2 {
         let envelope = MsgEnvelope {
@@ -121,7 +135,7 @@ pub async fn send_chunk(
             client_id: client_id.to_string(),
             message_type: message_type::BOT,
             message_state: message_state::FINISH,
-            item_list: vec![Item::text(text)],
+            item_list: items.clone(),
             context_token: current_ctx.map(str::to_string),
         };
         let req = SendReq {

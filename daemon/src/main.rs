@@ -16,6 +16,9 @@ mod store;
 /// those consumers yet.
 #[allow(dead_code)]
 mod net;
+/// Signed webhook dispatcher, wired by the engine (Phase 2).
+#[allow(dead_code)]
+mod webhook;
 
 fn main() {
     let cfg = match config::Config::from_env() {

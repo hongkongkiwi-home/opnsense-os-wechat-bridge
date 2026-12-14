@@ -1,5 +1,926 @@
-//! Engine: delivery state machine (§Delivery protection), poll fan-out,
-//! outbound path. Grows through Phase 2.
+//! Engine (§Task 2.5): owns the iLink client, stores, delivery gate,
+//! broadcast bus and webhook dispatcher. The poller (`ilink::poll`) feeds
+//! [`PollEvent`]s in; the HTTP API (Phase 3) feeds outbound requests in.
+//! Fan-out happens before any cursor persistence — the Phase 1 poller
+//! already guarantees that ordering (hermes invariant).
 
-#[allow(dead_code)]
 pub mod delivery;
+pub mod outbound;
+
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use tokio::sync::{broadcast, mpsc, watch};
+
+use crate::ilink::poll::{Poller, PollEvent};
+use crate::ilink::types::Message;
+use crate::ilink::typing::TypingCache;
+use crate::net::client::Transport;
+use crate::net::headers::{IlinkHeaders, CHANNEL_VERSION};
+use crate::store::contacts::ContactStore;
+use crate::store::cursor::CursorStore;
+use crate::store::journal::Journal;
+use crate::store::pending::PendingStore;
+use crate::store::session::Session;
+use crate::store::unix_now;
+use crate::webhook::WebhookDispatcher;
+use delivery::OutboundGate;
+
+/// Bus events (§Canonical API SSE list); webhook alert names match.
+#[derive(Debug, Clone)]
+pub enum Event {
+    MessageReceived {
+        seq: u64,
+        from: String,
+        from_name: Option<String>,
+        text: Option<String>,
+        msg_type: i64,
+    },
+    MessageSent {
+        to: String,
+        message_id: Option<u64>,
+    },
+    /// The bot-echo round trip confirmed a sent message_id.
+    EchoConfirmed {
+        message_id: u64,
+    },
+    DeliveryBuffered {
+        to: String,
+        entry_id: String,
+    },
+    DeliveryFlushed {
+        to: String,
+        count: usize,
+    },
+    /// ret=-14 from getupdates: the session is gone (re-QR required).
+    SessionExpired,
+    Login,
+    Logout,
+}
+
+/// Engine tunables (from Config; split out so tests can shorten them).
+#[derive(Debug, Clone)]
+pub struct EngineOptions {
+    pub auto_flush: bool,
+    /// Global outbound spacing (WECHAT_SEND_SPACING_MS).
+    pub send_spacing: Duration,
+    /// Pause after ret=-14 (WECHAT_STALE_RETRY_HOURS; 0 = stop).
+    pub stale_retry: Duration,
+    /// Pending TTL for the normal class (WECHAT_PENDING_TTL_HOURS).
+    pub pending_ttl_hours: u64,
+}
+
+impl Default for EngineOptions {
+    fn default() -> Self {
+        Self {
+            auto_flush: true,
+            send_spacing: Duration::from_millis(300),
+            stale_retry: Duration::from_secs(3600),
+            pending_ttl_hours: 72,
+        }
+    }
+}
+
+/// Bound for the echo-await map (sends with no echo ever confirming).
+const ECHO_AWAIT_CAP: usize = 2048;
+
+pub struct Engine {
+    pub opts: EngineOptions,
+    /// Stable account key for webhook payloads (session.account_id).
+    pub account_id: String,
+    pub transport: Arc<dyn Transport>,
+    pub headers: IlinkHeaders,
+    pub cursor: Arc<CursorStore>,
+    pub contacts: Arc<ContactStore>,
+    pub journal: Arc<Journal>,
+    pub pending: Arc<PendingStore>,
+    pub gate: Arc<OutboundGate>,
+    pub bus: broadcast::Sender<Event>,
+    pub webhook: WebhookDispatcher,
+    /// Per-contact typing ticket cache for the outbound typing hook.
+    pub typing: Arc<TypingCache>,
+    /// Per-contact single-flight locks (§Delivery: sends to one contact are
+    /// serialized).
+    pub single_flight: outbound::MutexMap,
+    /// Global outbound spacing between upstream sends.
+    pub spacing: outbound::GlobalSpacing,
+    /// Bot-echo message_id → delivery id awaiting confirmation. Bounded.
+    echo_awaiting: Mutex<HashMap<u64, String>>,
+}
+
+impl Engine {
+    /// Load every store under `data_dir` and build the engine around a
+    /// confirmed session. Webhook dispatch is supplied by the caller
+    /// (main wires url/secret from Config; tests inject fakes).
+    pub fn new(
+        data_dir: &Path,
+        session: &Session,
+        opts: EngineOptions,
+        transport: Arc<dyn Transport>,
+        webhook: WebhookDispatcher,
+    ) -> std::io::Result<Arc<Self>> {
+        let contacts = Arc::new(ContactStore::load(data_dir)?);
+        let journal = Arc::new(Journal::open(data_dir)?);
+        let pending = Arc::new(PendingStore::load(data_dir)?);
+        let gate = Arc::new(OutboundGate::new(
+            contacts.clone(),
+            pending.clone(),
+            opts.auto_flush,
+            opts.pending_ttl_hours,
+        ));
+        let send_spacing = opts.send_spacing;
+        let cursor = Arc::new(CursorStore::load(data_dir)?);
+        // Cursor persistence is write-through-on-change since Phase 1
+        // (fsync'd, strictly fresher than the §State 5 s write-behind) —
+        // the poller owns it; no separate write-behind task is needed.
+        let (bus, _) = broadcast::channel(1024);
+        let headers = IlinkHeaders {
+            base_url: session.base_url.clone(),
+            token: Some(session.token.clone()),
+            channel_version: CHANNEL_VERSION.into(),
+        };
+        Ok(Arc::new(Self {
+            account_id: session.account_id.clone(),
+            opts,
+            transport,
+            headers,
+            cursor,
+            contacts,
+            journal,
+            pending,
+            gate,
+            bus,
+            webhook,
+            typing: Arc::new(TypingCache::new()),
+            single_flight: outbound::MutexMap::new(),
+            spacing: outbound::GlobalSpacing::new(send_spacing),
+            echo_awaiting: Mutex::new(HashMap::new()),
+        }))
+    }
+
+    /// Subscribe to the event bus (SSE Phase 3, tests).
+    pub fn subscribe(&self) -> broadcast::Receiver<Event> {
+        self.bus.subscribe()
+    }
+
+    /// The poll loop: spawns the Phase 1 poller and consumes its events,
+    /// fanning each out through the engine. Returns when the shutdown
+    /// watch fires, the poller stops (stale session with retry disabled),
+    /// or the poll channel closes.
+    pub async fn run(self: Arc<Self>, shutdown: watch::Receiver<bool>) {
+        let (tx, mut rx) = mpsc::unbounded_channel::<PollEvent>();
+        let poller = Poller::new(
+            self.transport.clone(),
+            self.headers.clone(),
+            self.cursor.clone(),
+            tx,
+            shutdown.clone(),
+            self.opts.stale_retry,
+        );
+        let poller_task = tokio::spawn(poller.run());
+        let mut shutdown = shutdown;
+        loop {
+            let event = tokio::select! {
+                changed = shutdown.changed() => {
+                    if changed.is_err() || *shutdown.borrow_and_update() {
+                        break;
+                    }
+                    continue;
+                }
+                event = rx.recv() => match event {
+                    Some(ev) => ev,
+                    None => break,
+                },
+            };
+            if matches!(event, PollEvent::SessionExpired) {
+                self.handle_session_expired();
+                if self.opts.stale_retry.is_zero() {
+                    // The poller stops too (restart happens on re-login).
+                    break;
+                }
+                continue;
+            }
+            self.handle_poll_event(event).await;
+        }
+        let _ = poller_task.await;
+    }
+
+    /// One poll event → the §Task 2.5 inbound path.
+    pub async fn handle_poll_event(self: &Arc<Self>, event: PollEvent) {
+        match event {
+            PollEvent::Messages(batch) => {
+                for m in batch {
+                    self.handle_inbound_message(m).await;
+                }
+            }
+            PollEvent::Echoes(ids) => {
+                for id in ids {
+                    self.handle_echo(id);
+                }
+            }
+            PollEvent::SessionExpired => self.handle_session_expired(),
+        }
+    }
+
+    /// dedupe → journal → contacts → gate.on_inbound → bus → webhook →
+    /// auto-flush. (Journal dedupe is the last gate: the poller's in-memory
+    /// set already dropped most redeliveries.)
+    async fn handle_inbound_message(self: &Arc<Self>, m: Message) {
+        let raw = match serde_json::to_value(&m) {
+            Ok(raw) => raw,
+            Err(e) => {
+                log::warn!("inbound message not serializable, skipped: {e}");
+                return;
+            }
+        };
+        let entry = match self.journal.append(&m, &raw) {
+            Ok(Some(entry)) => entry,
+            Ok(None) => return, // upstream redelivery already journaled
+            Err(e) => {
+                log::error!("journal append failed, message not fanned out: {e}");
+                return;
+            }
+        };
+        let from = m.from_user_id.clone().unwrap_or_default();
+        let parsed = &entry.parsed;
+        let _ = self.contacts.on_inbound(
+            &from,
+            parsed.from_name.as_deref(),
+            None,
+            m.context_token.as_deref(),
+        );
+        let to_flush = self.gate.on_inbound(&from).unwrap_or_default();
+        let _ = self.bus.send(Event::MessageReceived {
+            seq: entry.seq,
+            from: from.clone(),
+            from_name: parsed.from_name.clone(),
+            text: parsed.text.clone(),
+            msg_type: parsed.msg_type,
+        });
+        // §Canonical webhook payload (media gains its {path,mime,size}
+        // shape when Phase 3 serves downloaded files).
+        self.webhook.emit_user(
+            "message.received",
+            &from,
+            m.message_id.as_ref().map(|id| id.0),
+            serde_json::json!({
+                "source": "wechat-bridge",
+                "event": "message.received",
+                "account_id": self.account_id,
+                "from_user": from,
+                "from_name": parsed.from_name,
+                "text": parsed.text,
+                "msg_type": parsed.msg_type,
+                "message_id": m.message_id.as_ref().map(|id| id.0),
+                "reference": parsed.quote,
+                "media": parsed.media,
+                "timestamp": entry.ts,
+                "is_command": parsed
+                    .text
+                    .as_deref()
+                    .map(|t| t.starts_with('/'))
+                    .unwrap_or(false),
+            }),
+        );
+        if !to_flush.is_empty() {
+            let report = self.flush_contact(&from).await;
+            if !report.flushed.is_empty() {
+                let count = report.flushed.len();
+                let _ = self.bus.send(Event::DeliveryFlushed {
+                    to: from.clone(),
+                    count,
+                });
+                self.webhook.emit(
+                    "delivery.flushed",
+                    None,
+                    serde_json::json!({
+                        "event": "delivery.flushed",
+                        "account_id": self.account_id,
+                        "to": from,
+                        "count": count,
+                        "timestamp": unix_now(),
+                    }),
+                );
+            }
+        }
+    }
+
+    /// Bot-echo delivery confirmation (§Task 2.5): a message_id we sent and
+    /// are awaiting flips its delivery stage to `confirmed`.
+    pub fn handle_echo(&self, message_id: u64) {
+        let delivery_id = {
+            let mut awaiting = self.echo_awaiting.lock().unwrap_or_else(|e| e.into_inner());
+            awaiting.remove(&message_id)
+        };
+        if let Some(delivery_id) = delivery_id {
+            self.gate
+                .record_stage(&delivery_id, delivery::DeliveryStage::Confirmed { message_id });
+            let _ = self.bus.send(Event::EchoConfirmed { message_id });
+        }
+    }
+
+    /// Record that a sent message_id awaits its bot-echo confirmation.
+    pub fn await_echo(&self, message_id: u64, delivery_id: String) {
+        let mut awaiting = self.echo_awaiting.lock().unwrap_or_else(|e| e.into_inner());
+        if awaiting.len() >= ECHO_AWAIT_CAP {
+            // Drop the oldest entries (HashMap iteration order is loose, but
+            // the cap only bounds memory; misses degrade to unconfirmed).
+            let excess = awaiting.len() + 1 - ECHO_AWAIT_CAP;
+            for key in awaiting.keys().take(excess).cloned().collect::<Vec<_>>() {
+                awaiting.remove(&key);
+            }
+        }
+        awaiting.insert(message_id, delivery_id);
+    }
+
+    fn handle_session_expired(&self) {
+        log::warn!("session expired (-14); fanning out session.expired");
+        let _ = self.bus.send(Event::SessionExpired);
+        self.webhook.emit(
+            "session.expired",
+            None,
+            serde_json::json!({
+                "event": "session.expired",
+                "account_id": self.account_id,
+                "timestamp": unix_now(),
+            }),
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ilink::testutil::FakeTransport;
+    use crate::net::client::HttpResponse;
+    use bytes::Bytes;
+    use delivery::{DeliveryStage, WARN_FOOTER};
+    use outbound::{SendRequest, SendResponse};
+    use std::time::Instant;
+
+    fn tempdir(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "wxbr-engine-{name}-{}-{}",
+            std::process::id(),
+            crate::net::headers::rand_u32()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn sample_session(account: &str) -> Session {
+        Session {
+            account_id: account.into(),
+            ilink_user_id: account.into(),
+            ilink_bot_id: "bot-1".into(),
+            token: "tok".into(),
+            base_url: "https://ilinkai.weixin.qq.com".into(),
+            cdn_base_url: "https://novac2c.cdn.weixin.qq.com/c2c".into(),
+            created_at: unix_now(),
+            last_refresh_at: unix_now(),
+            last_poll_at: None,
+            spam_ticket: None,
+        }
+    }
+
+    fn send_ok(message_id: u64) -> Scripted2 {
+        json_resp(serde_json::json!({"ret": 0, "message_id": message_id}))
+    }
+
+    type Scripted2 = crate::ilink::testutil::Scripted;
+
+    fn json_resp(v: serde_json::Value) -> Scripted2 {
+        Scripted2::Resp(HttpResponse {
+            status: 200,
+            headers: vec![("content-type".into(), "application/json".into())],
+            body: Bytes::from(v.to_string()),
+        })
+    }
+
+    struct Fixture {
+        dir: std::path::PathBuf,
+        engine: Arc<Engine>,
+        ilink: Arc<FakeTransport>,
+        hooks: Arc<FakeTransport>,
+    }
+
+    fn fixture(name: &str, auto_flush: bool) -> Fixture {
+        let dir = tempdir(name);
+        let ilink = Arc::new(FakeTransport::new(vec![]));
+        // Looping: every accepted POST replays 200 {"ok":true} forever.
+        let hooks = Arc::new(FakeTransport::new_looping(vec![json_resp(
+            serde_json::json!({"ok": true}),
+        )]));
+        let (webhook, _handle) = WebhookDispatcher::start(
+            hooks.clone(),
+            Some("http://127.0.0.1:9123/hook".into()),
+            "hook-secret".into(),
+            Arc::new(Vec::new()),
+            Duration::ZERO,
+            5,
+        );
+        let engine = Engine::new(
+            &dir,
+            &sample_session("acct-10001"),
+            EngineOptions {
+                auto_flush,
+                send_spacing: Duration::ZERO,
+                stale_retry: Duration::ZERO,
+                pending_ttl_hours: 72,
+            },
+            ilink.clone(),
+            webhook,
+        )
+        .unwrap();
+        Fixture { dir, engine, ilink, hooks }
+    }
+
+    fn inbound_msg(id: u64, from: &str, text: &str, ctx: &str) -> Message {
+        let raw = serde_json::json!({
+            "seq": id,
+            "message_id": id,
+            "from_user_id": from,
+            "message_type": 1,
+            "item_list": [{"type": 1, "text_item": {"text": text}}],
+            "context_token": ctx,
+            "from_nick": "Alice",
+        });
+        serde_json::from_value(raw).unwrap()
+    }
+
+    async fn wait_for_requests(fake: &Arc<FakeTransport>, n: usize) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while fake.request_count() < n {
+            assert!(Instant::now() < deadline, "timed out waiting for {n} webhook posts");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    /// Empty the bus channel so later next_event calls see only new events.
+    fn drain_events(rx: &mut tokio::sync::broadcast::Receiver<Event>) {
+        loop {
+            match rx.try_recv() {
+                Ok(_) | Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => continue,
+                Err(_) => return,
+            }
+        }
+    }
+
+    /// Wait for the next event matching `pred`, skipping unrelated ones.
+    /// Wait until a webhook POST with `x-wb-event == name` arrives.
+    async fn wait_for_hook_event(fake: &Arc<FakeTransport>, name: &str) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            for i in 0..fake.request_count() {
+                if fake.request(i).header("x-wb-event") == Some(name) {
+                    return;
+                }
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for webhook {name}");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    async fn next_event_matching(
+        rx: &mut tokio::sync::broadcast::Receiver<Event>,
+        pred: impl Fn(&Event) -> bool,
+        what: &str,
+    ) -> Event {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            match rx.try_recv() {
+                Ok(ev) if pred(&ev) => return ev,
+                Ok(_) | Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::TryRecvError::Empty) => {
+                    assert!(Instant::now() < deadline, "timed out waiting for {what}");
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                Err(e) => panic!("{what}: {e}"),
+            }
+        }
+    }
+
+    async fn next_event(rx: &mut tokio::sync::broadcast::Receiver<Event>, what: &str) -> Event {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            match rx.try_recv() {
+                Ok(ev) => return ev,
+                Err(tokio::sync::broadcast::error::TryRecvError::Empty) => {
+                    assert!(Instant::now() < deadline, "timed out waiting for {what}");
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                Err(e) => panic!("{what}: {e}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn inbound_round_trip_journal_contacts_bus_webhook() {
+        let fx = fixture("roundtrip", true);
+        let mut events = fx.engine.subscribe();
+        let msg = inbound_msg(1001, "u@im.wechat", "hello there", "ctx-1");
+        fx.engine.handle_poll_event(PollEvent::Messages(vec![msg])).await;
+
+        // Journal: seq assigned, raw preserved verbatim, parsed extracted.
+        let entries = fx.engine.journal.read_range(1, 10).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].seq, 1);
+        assert_eq!(entries[0].parsed.text.as_deref(), Some("hello there"));
+        assert_eq!(entries[0].raw["context_token"], "ctx-1");
+        assert_eq!(entries[0].raw["from_nick"], "Alice", "verbatim extras kept");
+
+        // Contacts: learned only from inbound.
+        let c = fx.engine.contacts.get("u@im.wechat").unwrap();
+        assert_eq!(c.name, "Alice");
+        assert_eq!(c.last_context_token.as_deref(), Some("ctx-1"));
+        assert!(fx.engine.contacts.can_proactive("u@im.wechat"));
+
+        // Bus: MessageReceived observed.
+        match next_event(&mut events, "MessageReceived").await {
+            Event::MessageReceived { seq, from, text, .. } => {
+                assert_eq!((seq, from.as_str(), text.as_deref()), (1, "u@im.wechat", Some("hello there")));
+            }
+            other => panic!("wrong event {other:?}"),
+        }
+
+        // Webhook: signed, named, payload-shaped.
+        wait_for_requests(&fx.hooks, 1).await;
+        let req = fx.hooks.request(0);
+        assert_eq!(req.header("x-wb-event"), Some("message.received"));
+        let expected_sig = crate::webhook::sign_body("hook-secret", req.body.as_deref().unwrap());
+        assert_eq!(req.header("x-wb-signature"), Some(expected_sig.as_str()));
+        let body: serde_json::Value = serde_json::from_slice(req.body.as_deref().unwrap()).unwrap();
+        assert_eq!(body["source"], "wechat-bridge");
+        assert_eq!(body["account_id"], "acct-10001");
+        assert_eq!(body["from_user"], "u@im.wechat");
+        assert_eq!(body["from_name"], "Alice");
+        assert_eq!(body["text"], "hello there");
+        assert_eq!(body["message_id"], 1001);
+        assert_eq!(body["is_command"], false);
+
+        // A redelivered message id fans out nothing new.
+        let dup = inbound_msg(1001, "u@im.wechat", "hello there", "ctx-1");
+        fx.engine.handle_poll_event(PollEvent::Messages(vec![dup])).await;
+        assert_eq!(fx.engine.journal.read_range(1, 10).unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(&fx.dir);
+    }
+
+    #[tokio::test]
+    async fn outbound_direct_send_uses_context_and_confirms_on_echo() {
+        let fx = fixture("direct", true);
+        let mut events = fx.engine.subscribe();
+        // Learn the contact (inbound carries the context token).
+        let msg = inbound_msg(1001, "u@im.wechat", "ping", "ctx-1");
+        fx.engine.handle_poll_event(PollEvent::Messages(vec![msg])).await;
+        // Drain the inbound events so later asserts are precise.
+        let _ = events.try_recv();
+
+        // Script the sendmessage ack.
+        fx.ilink.push(send_ok(2002));
+        let resp = fx
+            .engine
+            .send_text(SendRequest {
+                to_query: "Alice",
+                text: "hi",
+                source: "api",
+                request_id: Some("r1"),
+                allow_buffer: true,
+            })
+            .await;
+        let SendResponse::Direct { message_id, stage } = resp else {
+            panic!("want Direct, got {resp:?}")
+        };
+        assert_eq!(message_id, 2002);
+        assert_eq!(stage, DeliveryStage::Direct { message_id: 2002 });
+
+        // The wire request echoed the learned context token + client_id.
+        let req = fx.ilink.last_request();
+        assert!(req.url.contains("/ilink/bot/sendmessage"));
+        let body = req.body_json();
+        assert_eq!(body["msg"]["to_user_id"], "u@im.wechat");
+        assert_eq!(body["msg"]["context_token"], "ctx-1");
+        assert!(body["msg"]["client_id"]
+            .as_str()
+            .unwrap()
+            .starts_with("wechatbridge-"));
+
+        // Contacts counted one consecutive send; stage recorded by request_id.
+        assert_eq!(fx.engine.contacts.get("u@im.wechat").unwrap().consecutive_sends, 1);
+        assert_eq!(fx.engine.gate.stage_of("r1"), Some(DeliveryStage::Direct { message_id: 2002 }));
+
+        // Bus MessageSent; then the bot echo flips the stage to confirmed.
+        match next_event(&mut events, "MessageSent").await {
+            Event::MessageSent { to, message_id } => {
+                assert_eq!((to.as_str(), message_id), ("u@im.wechat", Some(2002)));
+            }
+            other => panic!("wrong event {other:?}"),
+        }
+        fx.engine.handle_poll_event(PollEvent::Echoes(vec![2002])).await;
+        assert_eq!(fx.engine.gate.stage_of("r1"), Some(DeliveryStage::Confirmed { message_id: 2002 }));
+        match next_event(&mut events, "EchoConfirmed").await {
+            Event::EchoConfirmed { message_id } => assert_eq!(message_id, 2002),
+            other => panic!("wrong event {other:?}"),
+        }
+        // A stray echo for an unknown id is a no-op.
+        fx.engine.handle_poll_event(PollEvent::Echoes(vec![999999])).await;
+        let _ = std::fs::remove_dir_all(&fx.dir);
+    }
+
+    #[tokio::test]
+    async fn idempotent_replay_and_conflict_on_outbound() {
+        let fx = fixture("idem", true);
+        let msg = inbound_msg(1001, "u@im.wechat", "ping", "ctx-1");
+        fx.engine.handle_poll_event(PollEvent::Messages(vec![msg])).await;
+        fx.ilink.push(send_ok(2002));
+        let first = fx
+            .engine
+            .send_text(SendRequest {
+                to_query: "u@im.wechat",
+                text: "hi",
+                source: "api",
+                request_id: Some("r1"),
+                allow_buffer: true,
+            })
+            .await;
+        assert!(matches!(first, SendResponse::Direct { .. }));
+        let requests_after_first = fx.ilink.request_count();
+
+        // Replay (same request_id + same fingerprint): original result,
+        // deduplicated, NO new upstream send.
+        let replay = fx
+            .engine
+            .send_text(SendRequest {
+                to_query: "u@im.wechat",
+                text: "hi",
+                source: "api",
+                request_id: Some("r1"),
+                allow_buffer: true,
+            })
+            .await;
+        assert_eq!(replay, SendResponse::Replayed {
+            stage: DeliveryStage::Direct { message_id: 2002 },
+            buffered: false,
+        });
+        assert_eq!(fx.ilink.request_count(), requests_after_first, "replay never re-sends");
+        // Counter unchanged by the replay.
+        assert_eq!(fx.engine.contacts.get("u@im.wechat").unwrap().consecutive_sends, 1);
+
+        // Conflict (same request_id, different payload).
+        let conflict = fx
+            .engine
+            .send_text(SendRequest {
+                to_query: "u@im.wechat",
+                text: "different",
+                source: "api",
+                request_id: Some("r1"),
+                allow_buffer: true,
+            })
+            .await;
+        assert_eq!(conflict, SendResponse::IdempotencyConflict);
+        assert_eq!(fx.ilink.request_count(), requests_after_first);
+        let _ = std::fs::remove_dir_all(&fx.dir);
+    }
+
+    #[tokio::test]
+    async fn tenth_send_carries_warn_footer_then_buffers() {
+        let fx = fixture("warn", true);
+        let mut events = fx.engine.subscribe();
+        let msg = inbound_msg(1001, "u@im.wechat", "ping", "ctx-1");
+        fx.engine.handle_poll_event(PollEvent::Messages(vec![msg])).await;
+        let _ = events.try_recv();
+
+        // Nine scripted sends (counter 0 → 9).
+        for i in 0..9 {
+            fx.ilink.push(send_ok(2000 + i));
+            let resp = fx
+                .engine
+                .send_text(SendRequest {
+                    to_query: "u@im.wechat",
+                    text: "spam",
+                    source: "api",
+                    request_id: None,
+                    allow_buffer: true,
+                })
+                .await;
+            assert!(matches!(resp, SendResponse::Direct { .. }), "send {i}: {resp:?}");
+        }
+        assert_eq!(fx.engine.contacts.get("u@im.wechat").unwrap().consecutive_sends, 9);
+        drain_events(&mut events);
+
+        // The 10th goes out WITH the footer appended, status Warned.
+        fx.ilink.push(send_ok(3000));
+        let resp = fx
+            .engine
+            .send_text(SendRequest {
+                to_query: "u@im.wechat",
+                text: "tenth",
+                source: "api",
+                request_id: None,
+                allow_buffer: true,
+            })
+            .await;
+        assert!(matches!(resp, SendResponse::Direct { message_id: 3000, .. }));
+        let body = fx.ilink.last_request().body_json();
+        let sent_text = body["msg"]["item_list"][0]["text_item"]["text"].as_str().unwrap();
+        assert_eq!(sent_text, format!("tenth\n{WARN_FOOTER}"), "footer appended to the 10th");
+        assert_eq!(fx.engine.contacts.get("u@im.wechat").unwrap().delivery_status, crate::store::contacts::DeliveryStatus::Warned);
+
+        // The 11th buffers: no upstream request, queue gains an entry.
+        let before = fx.ilink.request_count();
+        let resp = fx
+            .engine
+            .send_text(SendRequest {
+                to_query: "u@im.wechat",
+                text: "eleventh",
+                source: "api",
+                request_id: Some("r11"),
+                allow_buffer: true,
+            })
+            .await;
+        let SendResponse::Buffered { entry_id, blocked_reason } = resp else {
+            panic!("want Buffered, got {resp:?}")
+        };
+        assert_eq!(blocked_reason, crate::store::pending::BlockedReason::Quota10);
+        assert_eq!(fx.ilink.request_count(), before, "buffered send never hits upstream");
+        assert_eq!(fx.engine.pending.pending_for("u@im.wechat").len(), 1);
+        match next_event_matching(&mut events, |ev| matches!(ev, Event::DeliveryBuffered { .. }), "DeliveryBuffered").await {
+            Event::DeliveryBuffered { to, entry_id: eid } => {
+                assert_eq!((to.as_str(), eid.as_str()), ("u@im.wechat", entry_id.as_str()));
+            }
+            other => panic!("wrong event {other:?}"),
+        }
+        // message.received + message.sent + the buffered alert.
+        wait_for_hook_event(&fx.hooks, "delivery.buffered").await;
+
+        // allow_buffer=false → Refused (canonical API maps to HTTP 400).
+        let resp = fx
+            .engine
+            .send_text(SendRequest {
+                to_query: "u@im.wechat",
+                text: "no-buffer",
+                source: "api",
+                request_id: None,
+                allow_buffer: false,
+            })
+            .await;
+        assert!(matches!(resp, SendResponse::Refused { .. }));
+        let _ = std::fs::remove_dir_all(&fx.dir);
+    }
+
+    #[tokio::test]
+    async fn inbound_reply_auto_flushes_buffered_oldest_first() {
+        let fx = fixture("autoflush", true);
+        let mut events = fx.engine.subscribe();
+        let msg = inbound_msg(1001, "u@im.wechat", "ping", "ctx-1");
+        fx.engine.handle_poll_event(PollEvent::Messages(vec![msg])).await;
+        let _ = events.try_recv();
+        // Prime the contact to the limit, then buffer two messages.
+        for _ in 0..10 {
+            fx.engine.contacts.record_send("u@im.wechat", crate::store::contacts::DeliveryStatus::Normal).unwrap();
+        }
+        for text in ["first", "second"] {
+            fx.engine
+                .send_text(SendRequest {
+                    to_query: "u@im.wechat",
+                    text,
+                    source: "api",
+                    request_id: None,
+                    allow_buffer: true,
+                })
+                .await;
+        }
+        assert_eq!(fx.engine.pending.pending_for("u@im.wechat").len(), 2);
+        drain_events(&mut events);
+
+        // The reply arrives: auto-flush fires, oldest first, with spacing.
+        fx.ilink.push(send_ok(5001));
+        fx.ilink.push(send_ok(5002));
+        let reply = inbound_msg(3001, "u@im.wechat", "hi, what did I miss?", "ctx-2");
+        fx.engine.handle_poll_event(PollEvent::Messages(vec![reply])).await;
+
+        assert_eq!(fx.engine.pending.pending_for("u@im.wechat").len(), 0, "queue drained");
+        assert_eq!(fx.engine.contacts.get("u@im.wechat").unwrap().consecutive_sends, 2,
+            "reset by inbound, then two flush sends counted");
+        let sent_texts: Vec<String> = (0..2)
+            .map(|i| {
+                let body = fx.ilink.request(
+                    fx.ilink.request_count() - 2 + i,
+                ).body_json();
+                body["msg"]["item_list"][0]["text_item"]["text"].as_str().unwrap().to_string()
+            })
+            .collect();
+        assert_eq!(sent_texts, vec!["first", "second"], "oldest flushed first");
+
+        match next_event_matching(&mut events, |ev| matches!(ev, Event::DeliveryFlushed { .. }), "DeliveryFlushed").await {
+            Event::DeliveryFlushed { to, count } => assert_eq!((to.as_str(), count), ("u@im.wechat", 2)),
+            other => panic!("wrong event {other:?}"),
+        }
+        wait_for_hook_event(&fx.hooks, "delivery.flushed").await;
+        let _ = std::fs::remove_dir_all(&fx.dir);
+    }
+
+    #[tokio::test]
+    async fn poller_to_engine_end_to_end() {
+        let fx = fixture("poller", true);
+        let _events = fx.engine.subscribe();
+        // Round 1: a user message + a fresh cursor; round 2+: empty.
+        fx.ilink.push(json_resp(serde_json::json!({
+            "ret": 0,
+            "get_updates_buf": "cursor-1",
+            "msgs": [{
+                "seq": 1,
+                "message_id": 1001,
+                "from_user_id": "u@im.wechat",
+                "message_type": 1,
+                "item_list": [{"type": 1, "text_item": {"text": "via poller"}}],
+                "context_token": "ctx-9",
+            }],
+        })));
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let engine = fx.engine.clone();
+        let run_task = tokio::spawn(async move { engine.run(shutdown_rx.clone()).await });
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while fx.engine.journal.read_range(1, 10).unwrap().is_empty() {
+            assert!(Instant::now() < deadline, "poller → engine fan-out never happened");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let entries = fx.engine.journal.read_range(1, 10).unwrap();
+        assert_eq!(entries[0].parsed.text.as_deref(), Some("via poller"));
+        assert!(fx.engine.contacts.get("u@im.wechat").is_some());
+        // Cursor advanced and persisted (write-through on change).
+        assert_eq!(fx.engine.cursor.get(), "cursor-1");
+
+        // Shutdown stops the loop promptly.
+        let _ = shutdown_tx.send(true);
+        let _ = run_task.await;
+        let _ = std::fs::remove_dir_all(&fx.dir);
+    }
+
+    #[tokio::test]
+    async fn session_expired_fans_out_and_stops_when_retry_disabled() {
+        let fx = fixture("stale", true);
+        let mut events = fx.engine.subscribe();
+        fx.ilink.push(json_resp(serde_json::json!({"ret": -14, "errmsg": "session expired"})));
+        let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let engine = fx.engine.clone();
+        let run_task = tokio::spawn(async move { engine.run(shutdown_rx.clone()).await });
+        match next_event(&mut events, "SessionExpired").await {
+            Event::SessionExpired => {}
+            other => panic!("wrong event {other:?}"),
+        }
+        // stale_retry == 0 → the run loop exits without being told.
+        let _ = tokio::time::timeout(Duration::from_secs(2), run_task).await
+            .expect("run loop should stop when stale_retry is 0");
+        wait_for_requests(&fx.hooks, 1).await;
+        assert_eq!(fx.hooks.request(0).header("x-wb-event"), Some("session.expired"));
+        let _ = std::fs::remove_dir_all(&fx.dir);
+    }
+
+    #[tokio::test]
+    async fn unknown_contact_query_fails_with_plan_error() {
+        let fx = fixture("unknown", true);
+        let resp = fx
+            .engine
+            .send_text(SendRequest {
+                to_query: "ghost",
+                text: "x",
+                source: "api",
+                request_id: None,
+                allow_buffer: true,
+            })
+            .await;
+        let SendResponse::Failed { error } = resp else {
+            panic!("want Failed, got {resp:?}")
+        };
+        assert_eq!(error, "contact not found: ghost (user must message the bot first)");
+        let _ = std::fs::remove_dir_all(&fx.dir);
+    }
+
+    #[tokio::test]
+    async fn uncertain_send_is_surfaced_not_retried() {
+        let fx = fixture("uncertain", true);
+        let msg = inbound_msg(1001, "u@im.wechat", "ping", "ctx-1");
+        fx.engine.handle_poll_event(PollEvent::Messages(vec![msg])).await;
+        // Timeout inside sendmessage → Uncertain (never retried).
+        fx.ilink.push(Scripted2::Timeout);
+        let resp = fx
+            .engine
+            .send_text(SendRequest {
+                to_query: "u@im.wechat",
+                text: "maybe",
+                source: "api",
+                request_id: None,
+                allow_buffer: true,
+            })
+            .await;
+        assert_eq!(resp, SendResponse::AcceptedUnconfirmed);
+        assert_eq!(fx.ilink.request_count(), 1, "no auto-retry after timeout");
+        assert_eq!(fx.engine.contacts.get("u@im.wechat").unwrap().consecutive_sends, 0,
+            "uncertain never bumps the counter");
+        let _ = std::fs::remove_dir_all(&fx.dir);
+    }
+}

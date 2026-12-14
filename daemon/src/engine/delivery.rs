@@ -302,13 +302,10 @@ impl OutboundGate {
     /// first non-Sent outcome (§Task 2.4). Each Sent entry is marked Pulled
     /// and counted; Uncertain marks the entry and stops; a rate-limited
     /// failure keeps the remaining queue intact.
-    pub async fn flush(
-        &self,
-        user_id: &str,
-        budget: usize,
-        spacing: Duration,
-        sender: &mut dyn FnMut(PendingEntry) -> BoxFuture<'static, SendOutcome>,
-    ) -> FlushReport {
+    pub async fn flush<F>(&self, user_id: &str, budget: usize, spacing: Duration, mut sender: F) -> FlushReport
+    where
+        F: FnMut(PendingEntry) -> BoxFuture<'static, SendOutcome> + Send,
+    {
         let mut report = FlushReport::default();
         let queue = self.pending.pending_for(user_id);
         if queue.is_empty() {
@@ -323,7 +320,7 @@ impl OutboundGate {
             if i > 0 && !spacing.is_zero() {
                 tokio::time::sleep(spacing).await;
             }
-            let outcome = sender(entry.clone()).await;
+            let outcome = (sender)(entry.clone()).await;
             match &outcome {
                 SendOutcome::Sent { message_id } => {
                     let id = message_id.to_owned();
@@ -622,8 +619,8 @@ mod tests {
         for t in ["a", "b", "c"] {
             fx.gate.buffer(user, "text", serde_json::json!({"text": t}), "api", BlockedReason::Quota10, None, None, false).unwrap();
         }
-        let mut sender = box_sender(VecDeque::from(vec![sent(1), sent(2), sent(3)]));
-        let report = fx.gate.flush(user, 10, Duration::ZERO, &mut sender).await;
+        let sender = box_sender(VecDeque::from(vec![sent(1), sent(2), sent(3)]));
+        let report = fx.gate.flush(user, 10, Duration::ZERO, sender).await;
         assert_eq!(report.flushed, vec![
             (report.flushed[0].0.clone(), 1),
             (report.flushed[1].0.clone(), 2),
@@ -646,8 +643,8 @@ mod tests {
         for t in ["a", "b", "c"] {
             fx.gate.buffer(user, "text", serde_json::json!({"text": t}), "api", BlockedReason::Quota10, None, None, false).unwrap();
         }
-        let mut sender = box_sender(VecDeque::from(vec![sent(1), sent(2)]));
-        let report = fx.gate.flush(user, 2, Duration::ZERO, &mut sender).await;
+        let sender = box_sender(VecDeque::from(vec![sent(1), sent(2)]));
+        let report = fx.gate.flush(user, 2, Duration::ZERO, sender).await;
         assert_eq!(report.flushed.len(), 2);
         assert_eq!(report.stopped_reason, Some(FlushStop::Budget));
         assert_eq!(fx.gate.pending.pending_for(user).len(), 1, "third entry untouched");
@@ -663,11 +660,11 @@ mod tests {
         for t in ["a", "b", "c"] {
             fx.gate.buffer(user, "text", serde_json::json!({"text": t}), "api", BlockedReason::Quota10, None, None, false).unwrap();
         }
-        let mut sender = box_sender(VecDeque::from(vec![
+        let sender = box_sender(VecDeque::from(vec![
             sent(1),
             SendOutcome::Failed(IlinkError::RateLimited { stale_variant: false }),
         ]));
-        let report = fx.gate.flush(user, 10, Duration::ZERO, &mut sender).await;
+        let report = fx.gate.flush(user, 10, Duration::ZERO, sender).await;
         assert_eq!(report.flushed.len(), 1);
         assert_eq!(report.stopped_reason, Some(FlushStop::ApiLimit));
         let queue = fx.gate.pending.pending_for(user);
@@ -683,8 +680,8 @@ mod tests {
         for t in ["a", "b"] {
             fx2.gate.buffer(user2, "text", serde_json::json!({"text": t}), "api", BlockedReason::Quota10, None, None, false).unwrap();
         }
-        let mut sender = box_sender(VecDeque::from(vec![sent(1), SendOutcome::Uncertain]));
-        let report = fx2.gate.flush(user2, 10, Duration::ZERO, &mut sender).await;
+        let sender = box_sender(VecDeque::from(vec![sent(1), SendOutcome::Uncertain]));
+        let report = fx2.gate.flush(user2, 10, Duration::ZERO, sender).await;
         assert_eq!(report.stopped_reason, Some(FlushStop::Uncertain));
         let uncertain = fx2.gate.pending.list(|_| true);
         assert_eq!(uncertain[0].state, PendingState::Pulled);
@@ -696,11 +693,11 @@ mod tests {
         for t in ["a", "b"] {
             fx3.gate.buffer(user3, "text", serde_json::json!({"text": t}), "api", BlockedReason::Quota10, None, None, false).unwrap();
         }
-        let mut sender = box_sender(VecDeque::from(vec![
+        let sender = box_sender(VecDeque::from(vec![
             sent(1),
             SendOutcome::Failed(IlinkError::Upstream { code: 7, errmsg: "server busy".into() }),
         ]));
-        let report = fx3.gate.flush(user3, 10, Duration::ZERO, &mut sender).await;
+        let report = fx3.gate.flush(user3, 10, Duration::ZERO, sender).await;
         assert!(matches!(report.stopped_reason, Some(FlushStop::Failed(_))));
         let states = fx3.gate.pending.list(|_| true);
         assert_eq!(states[0].state, PendingState::Pulled);
@@ -710,8 +707,8 @@ mod tests {
 
         // Empty queue reports QueueEmpty.
         let fx4 = fixture(true);
-        let mut sender = box_sender(VecDeque::new());
-        let report = fx4.gate.flush("nobody", 10, Duration::ZERO, &mut sender).await;
+        let sender = box_sender(VecDeque::new());
+        let report = fx4.gate.flush("nobody", 10, Duration::ZERO, sender).await;
         assert_eq!(report.stopped_reason, Some(FlushStop::QueueEmpty));
         let _ = std::fs::remove_dir_all(&fx.dir);
         let _ = std::fs::remove_dir_all(&fx2.dir);
