@@ -65,6 +65,46 @@ pub fn test_state_with(
     (state, dir, fake)
 }
 
+/// A minimal inbound user message for journal seeding.
+pub fn test_message(from: &str, text: &str, id: u64) -> crate::ilink::types::Message {
+    use crate::ilink::types::{Item, Message, MessageId};
+    Message {
+        seq: None,
+        message_id: Some(MessageId(id)),
+        from_user_id: Some(from.into()),
+        to_user_id: None,
+        client_id: None,
+        create_time_ms: None,
+        update_time_ms: None,
+        delete_time_ms: None,
+        session_id: None,
+        group_id: None,
+        message_type: Some(1),
+        message_state: None,
+        item_list: Some(vec![Item::text(text)]),
+        context_token: None,
+        run_id: None,
+        extra: Default::default(),
+    }
+}
+
+/// Append a message to the engine's journal, returning its seq.
+pub fn journal_append(
+    engine: &crate::engine::Engine,
+    from: &str,
+    text: &str,
+    id: u64,
+) -> u64 {
+    let m = test_message(from, text, id);
+    let raw = serde_json::to_value(&m).expect("serialize");
+    engine
+        .journal
+        .append(&m, &raw)
+        .expect("append")
+        .expect("fresh id")
+        .seq
+}
+
 /// Bind the router on a loopback port and serve in the background.
 pub async fn spawn_app(state: SharedState) -> SocketAddr {
     let app = super::router(state);
@@ -130,13 +170,15 @@ pub fn build_engine(
 }
 
 /// Install an engine WITHOUT spawning the poll loop (no background getupdates
-/// consumer racing the scripted responses). The poll loop's watch channel is
-/// still minted so logout/poll_running behave.
+/// consumer racing the scripted responses). The SSE pump IS spawned so live
+/// bus events reach `/api/v1/events`; the poll watch is still minted so
+/// logout/poll_running behave.
 pub fn set_engine(state: &SharedState, engine: Arc<crate::engine::Engine>) {
-    let (tx, _rx) = tokio::sync::watch::channel(false);
+    let (tx, rx) = tokio::sync::watch::channel(false);
     *super::lock_or_recover(&state.poll_ctl) = Some(tx);
     *super::lock_or_recover(&state.engine) = Some(engine.clone());
     state.sse.set_journal(engine.journal.clone());
+    tokio::spawn(super::sse::pump(engine, state.sse.clone(), rx));
 }
 
 /// Full install (poll loop + sse pump) — only for tests whose fake loops a

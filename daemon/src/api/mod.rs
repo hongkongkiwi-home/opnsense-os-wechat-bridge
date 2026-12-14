@@ -5,7 +5,9 @@
 //! values onto HTTP in one place (`api::send`) so engine evolution stays local.
 
 pub mod auth;
+pub mod events;
 pub mod media;
+pub mod messages;
 pub mod qr;
 pub mod send;
 pub mod sse;
@@ -150,6 +152,10 @@ pub fn router(state: SharedState) -> Router {
         .route("/send/voice", post(send::voice_dropped))
         .route("/typing", post(send::typing))
         .route("/pull", post(send::pull))
+        .route("/messages", get(messages::messages))
+        .route("/contacts", get(messages::contacts))
+        .route("/delivery", get(messages::delivery))
+        .route("/events", get(events::events))
         // Unknown /api/v1 paths still answer with the JSON envelope — and
         // keep the router non-empty so the auth layer actually runs.
         .fallback(|| async { err_resp(StatusCode::NOT_FOUND, "not found") })
