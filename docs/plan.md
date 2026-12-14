@@ -505,10 +505,24 @@ on `127.0.0.1:<port>` with `Authorization: Bearer`, and prints one JSON line (co
 (`daemon -r -S -T wechatbridge -p /var/run/wechatbridge.pid /usr/bin/env …`),
 `start_precmd` mkdir -m 700 of the data dir.
 
-**GUI**: `index.volt` (copy-adapt whatsapp-bridge's: settings form + status + QR panel) + optional
-dashboard widget (`WechatBridge.js` + `Metadata/WechatBridge.xml`) showing logged-in state,
-contact count, pending queue depth. The QR panel polls `qr`/`qrstatus` configd actions and renders
-the SVG returned by the daemon (no external JS).
+**GUI & OPNsense section hooks** (all under `src/opnsense/`, copy-adapt from whatsapp-bridge +
+rustdesk widget):
+- **Services → WeChat Bridge page**: `index.volt` with settings form + status + QR panel; the QR
+  panel polls `qr`/`qrstatus` configd actions and renders the daemon's SVG (no external JS).
+- **Dashboard widget (mandatory)**: `www/js/widgets/WechatBridge.js` + `Metadata/WechatBridge.xml`
+  (new-format OPNsense dashboard widget, same as whatsapp-bridge's). Tile: status dot (green =
+  `logged_in` and last poll ≤ 2 min, amber ≤ 30 min, red otherwise), account id, contact count,
+  pending-queue depth, session age with re-scan hint. Auto-refresh via the standard widget data
+  policy calling `configctl wechatbridge.status`; click-through to the Services page.
+- **Services list**: `plugins.inc.d/wechatbridge.inc` `services()` (pidfile + configd restart/
+  start/stop) — appears in OPNsense's built-in Services dashboard widget for free.
+- **Notifications**: `wechatbridge-daemon ctl notify` + configd action `notify` so any OPNsense
+  subsystem (cron jobs, scripts, Gateway-monitoring hooks) can push alerts to WeChat via
+  `configctl wechatbridge.notify 'text'`; research whether the notification pipeline
+  (`notices.inc` / System → Settings → Notifications) accepts a plugin backend — if yes, wire a
+  WeChat provider into that page like the built-in Telegram one; if no, document the cron wiring.
+- **Syslog**: `Syslog/local/wechatbridge.conf` filter → `/var/log/wechatbridge/`.
+- **Cron**: exposed actions are cron-ready (`System → Settings → Cron` can call configd commands).
 
 **Release workflow** (`release.yml`): job 1 `find src -name '*.php' | xargs php -l`, `sh -n` all shell
 scripts, XML validation of `src/**.xml`, `cd daemon && cargo test`; job 2 `vmactions/freebsd-vm`
@@ -942,7 +956,24 @@ This is the first real-world proof — do not proceed until a live WeChat messag
   XML well-formedness check (python ET over `src/**/*.xml`); `sh scripts/build-pkg.sh` stages.
 - Commit `feat(plugin): opnsense mvc + service integration`.
 
-**Task 5.2 — deploy & live round-trip on the router** (~1 h)
+**Task 5.2 — Dashboard widget + notifications hook** (~90 min)
+- Widget (mandatory, not optional): `www/js/widgets/WechatBridge.js` + `Metadata/WechatBridge.xml`,
+  copy-adapted from `../opnsense-os-whatsapp-bridge/src/opnsense/www/js/widgets/`. Content per
+  §Packaging (status dot with poll-age thresholds, account, contacts, pending depth, session-age
+  hint; auto-refresh via configd; click-through). Files land under `src/opnsense/www` so
+  `build-pkg.sh` stages them automatically.
+- Notifications: implement `wechatbridge-daemon ctl notify --text "…"` (uses the local API send to
+  the default contact or a configured notify target) + configd action `[notify]` in
+  `actions_wechatbridge.conf`. Timebox 30 min of research into hooking OPNsense's notification
+  pipeline (`/usr/local/etc/inc/notices.inc`, System → Settings → Notifications — the Telegram
+  provider shows the shape): if a plugin can register a backend cleanly, add the WeChat provider to
+  that page; otherwise document cron/script wiring (`configctl wechatbridge.notify`) with a ready
+  nightly-health-ping cron row example.
+- Verify: widget visible on the dashboard after deploy with live values; `configctl
+  wechatbridge.notify 'test'` delivers to WeChat.
+- Commit `feat(plugin): dashboard widget + notify action`.
+
+**Task 5.3 — deploy & live round-trip on the router** (~1 h)
 - `sh scripts/deploy.sh root@192.168.30.1`; in GUI: Services → WeChat Bridge → enable → apply;
   `configctl wechatbridge.status` → JSON `ok:true`; QR login by scanning (real WeChat);
   `configctl wechatbridge.sendtext 'filehelper' 'hello from opnsense'`.
@@ -950,7 +981,7 @@ This is the first real-world proof — do not proceed until a live WeChat messag
   `wechatbridge` entries in `/var/log/wechatbridge/`.
 - Commit `docs: deployment notes` (capture router ABI/version quirks found).
 
-**Task 5.3 — release pipeline** (~40 min): `release.yml` (php lint, shell syntax, XML validation,
+**Task 5.4 — release pipeline** (~40 min): `release.yml` (php lint, shell syntax, XML validation,
 `cargo test`, guard-test for forbidden C deps, vmactions build → artifacts → Release on `v*` tags).
 Verify: green run on main; tagged pre-release produces `os-wechat-bridge-0.1.0.pkg`.
 Commit `ci: build + release pipeline`.
@@ -1054,6 +1085,9 @@ Commit `feat(plugin): multi-account UI`.
    facade, including offline replay.
 7. `/api/webhook/grafana` alert lands in WeChat as formatted text.
 8. Reboot the router: daemon auto-starts, session resumes without re-scan, cursor continues.
+9. Dashboard widget shows live status (dot + counters); `configctl wechatbridge.notify 'test'`
+   delivers an OPNsense-originated message to WeChat; the plugin appears in the built-in Services
+   dashboard widget and `/var/log/wechatbridge/` receives syslog entries.
 
 ## Risks & mitigations
 
@@ -1072,7 +1106,8 @@ Commit `feat(plugin): multi-account UI`.
 2. Should `/api/v1/send` default `allow_buffer=true` (yuuouu parity) — planned yes.
 3. Facade buffered-send response shape (`ret:0` w/o `message_id`) — confirm acceptable for the
    specific clients you plan to run (Hermes retries on next inbound; openclaw errors visibly).
-4. Widget priority (dashboard tile vs full page only) — Phase 5.1 optional step.
+4. ~~Widget priority~~ RESOLVED: dashboard widget is mandatory (Task 5.2), plus `notify` configd
+   action for OPNsense-originated alerts.
 5. smartone-aon delivery mode: wechat-only, or dual-delivery (WhatsApp + WeChat) with per-destination
    enable flags? Decided in the smartone repo; this bridge is agnostic.
 
