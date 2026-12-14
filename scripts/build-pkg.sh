@@ -5,8 +5,11 @@ set -eu
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-DEFAULT_ABI="$(pkg config ABI 2>/dev/null || echo FreeBSD:15:amd64)"
-ABI="${WECHATBRIDGE_ABI:-${DEFAULT_ABI}}"
+# Packages MUST carry FreeBSD:14:amd64 to install on the house routers
+# (OPNsense 25.x — same pin as the release.yml VM). Hosts running a newer
+# FreeBSD would otherwise auto-detect a mismatching ABI; require an explicit
+# WECHATBRIDGE_ABI override to build for anything else.
+ABI="${WECHATBRIDGE_ABI:-FreeBSD:14:amd64}"
 DEFAULT_VERSION="$(awk -F= '/^PLUGIN_VERSION/ {gsub(/[ \t]/, "", $2); print $2; exit}' "$REPO_ROOT/Makefile" 2>/dev/null || echo 0.1.0)"
 VERSION="${WECHATBRIDGE_VERSION:-${DEFAULT_VERSION:-0.1.0}}"
 STAGE="$REPO_ROOT/dist/pkg-stage"
@@ -28,6 +31,14 @@ if [ -d "$REPO_ROOT/src/etc" ] && [ -d "$REPO_ROOT/src/opnsense" ]; then
              "$STAGE/usr/local/opnsense/scripts/OPNsense/WechatBridge/"* 2>/dev/null || true
 else
   echo "==> WARNING: src/etc + src/opnsense not present yet (Phase 5); staging the daemon binary only."
+fi
+
+# Keep the staged plugin version file (Firmware page / /api/v1/status parity)
+# in sync with the package version, whatever VERSION was resolved to.
+VERSION_JSON="$STAGE/usr/local/opnsense/version/wechat-bridge"
+if [ -f "$VERSION_JSON" ]; then
+  sed -i '' "s/\"product_version\": \"[^\"]*\"/\"product_version\": \"${VERSION}\"/" "$VERSION_JSON" 2>/dev/null ||
+    sed -i "s/\"product_version\": \"[^\"]*\"/\"product_version\": \"${VERSION}\"/" "$VERSION_JSON"
 fi
 
 install -m 0755 "$REPO_ROOT/dist/wechatbridge-daemon-freebsd-amd64" "$STAGE/usr/local/bin/wechatbridge-daemon"

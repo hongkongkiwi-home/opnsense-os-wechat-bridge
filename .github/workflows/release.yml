@@ -49,8 +49,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Build FreeBSD amd64 binary & .pkg
+        # pin ABI: packages must be FreeBSD:14:amd64 for OPNsense 25.x
         uses: vmactions/freebsd-vm@v1
-          # pin ABI: packages must be FreeBSD:14:amd64 for OPNsense 25.x
         with:
           release: "14.2"
           usesh: true

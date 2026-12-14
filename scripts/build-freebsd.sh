@@ -1,5 +1,5 @@
 #!/usr/bin/env sh
-# Cross-compile wechatbridge-daemon (Rust) for FreeBSD amd64 (OPNsense 26.x / FreeBSD 14.x)
+# Cross-compile wechatbridge-daemon (Rust) for FreeBSD amd64 (OPNsense / FreeBSD 14.x)
 # Works natively on macOS/Linux using rustup + rust-lld + a tiny cached FreeBSD 14.4 sysroot
 # (no Docker, no GitHub Actions, no zig required), or natively on FreeBSD.
 #
