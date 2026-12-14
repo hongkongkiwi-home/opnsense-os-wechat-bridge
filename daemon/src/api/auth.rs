@@ -37,8 +37,9 @@ pub async fn auth(State(state): State<SharedState>, req: Request, next: Next) ->
 }
 
 /// Token from `Authorization: Bearer <t>` | `X-Api-Token: <t>` | `?token=<t>`
-/// (first match wins; the header values win over the query string).
-fn supplied_token(req: &Request) -> Option<String> {
+/// (first match wins; the header values win over the query string). Shared
+/// with the facade auth layer (§Task 6.2).
+pub(crate) fn supplied_token(req: &Request) -> Option<String> {
     let headers = req.headers();
     if let Some(token) = headers
         .get(header::AUTHORIZATION)

@@ -8,6 +8,7 @@ pub mod auth;
 pub mod apps;
 pub mod compat;
 pub mod events;
+pub mod facade;
 pub mod media;
 pub mod messages;
 pub mod qr;
@@ -65,10 +66,9 @@ pub struct AppState {
     /// Facade app credentials (`apps.json`, §Task 6.1).
     pub apps: apps::AppStore,
     /// How long the facade `getupdates` long poll holds when the journal is
-    /// quiet (§Task 6.2; tests shorten this).
-    pub facade_hold: std::time::Duration,
+    /// quiet, in milliseconds (§Task 6.2; tests shorten this).
+    pub facade_hold_ms: std::sync::atomic::AtomicU64,
 }
-
 pub type SharedState = Arc<AppState>;
 
 /// Lock helper that survives a poisoned mutex (a panic in a handler must not
@@ -98,7 +98,7 @@ impl AppState {
             mcp: std::sync::OnceLock::new(),
             sse: sse::Hub::new(),
             apps: apps::AppStore::load(&data_dir),
-            facade_hold: std::time::Duration::from_secs(25),
+            facade_hold_ms: std::sync::atomic::AtomicU64::new(25_000),
         }
     }
 
@@ -148,6 +148,15 @@ impl AppState {
             .as_ref()
             .map(|tx| !*tx.borrow())
             .unwrap_or(false)
+    }
+
+    /// A receiver on the current poller's shutdown watch: fires (`true`) on
+    /// stop, closes when the engine is removed/swapped. The facade long poll
+    /// selects against it so a hold never outlives the session (§Task 6.2).
+    pub fn poll_ctl_subscribe(&self) -> Option<watch::Receiver<bool>> {
+        lock_or_recover(&self.poll_ctl)
+            .as_ref()
+            .map(watch::Sender::subscribe)
     }
 }
 
@@ -219,6 +228,10 @@ pub fn router(state: SharedState) -> Router {
             auth::cidr_check,
         ))
         .with_state(state.clone());
+    // §Task 6.2: the /ilink/* facade mounts outside the shared CIDR layer
+    // with its own auth + CIDR gate (Bearer = app token or main API token),
+    // the same pattern as /mcp.
+    let core = core.merge(facade::router(state.clone()));
     match state.mcp.get() {
         Some(mcp) => core.merge(crate::mcp::router(mcp.clone())),
         None => core,
