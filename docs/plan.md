@@ -1123,13 +1123,27 @@ async fn facade_getupdates(State(st): State<AppState>, Json(body): Json<Value>) 
 
 ### Phase 7 — Multi-account
 
-**Task 7.1** — namespace all stores under `accounts/<account_id>/` from Task 1 onward (design
-already accounts for it); engine map `HashMap<account_id, Engine>`; default account = first.
+Amended 2026-12-15 after code survey (Enabler: `Engine::new` already roots every store —
+contacts, journal, pending, quotes, cursor — off the `data_dir` it is handed, so an account
+root is just `<data_dir>/accounts/<account_id>/` with **no engine signature change**.
+`account_id` = `Credentials.user_id`. Upstream limits are per bot token, so the per-account
+gate/spacing comes free. The facade already proves per-app cursors over one journal; apps gain
+an account binding and `getupdates` filters by it.)
+
+**Task 7.1** — namespace all stores under `accounts/<account_id>/`; engine map
+`HashMap<account_id, Engine>`; default account = first (config `WECHAT_DEFAULT_ACCOUNT`
+override). Migration: on startup, legacy `<data_dir>/session.json` moves to
+`accounts/<id>/session.json` (legacy read stays as fallback). Journal entries and SSE/webhook
+payloads gain an additive `account` field (serde default `""` for old files).
 (~90 min) Commit `feat(engine): multi-account layout`.
 
-**Task 7.2** — `POST /api/v1/accounts` (start second QR), `GET /api/v1/accounts`,
-`POST /api/v1/accounts/default {"account_id"}`; `?account_id=` accepted on all v1 routes (default =
-default account); facade tokens bind to an account. (~60 min) Commit `feat(api): accounts`.
+**Task 7.2** — `POST /api/v1/accounts` (start second QR), `GET /api/v1/accounts` (id, bot_id,
+created_at, poll_running, default), `DELETE /api/v1/accounts/{id}[?purge=true]`,
+`POST /api/v1/accounts/default {"account_id"}`; `?account_id=` **or `X-Wechat-Account`**
+accepted on all v1 routes (default = default account); facade tokens bind to an account
+(`POST /api/v1/ilink/apps {"name","account"}`; absent = all accounts, unchanged). `status`
+gains `accounts: [...]`, top-level fields stay = default account. (~60 min) Commit
+`feat(api): accounts`.
 
 **Task 7.3** — GUI: account selector in index.volt + widget multi-line status. (~30 min)
 Commit `feat(plugin): multi-account UI`.
@@ -1248,6 +1262,7 @@ WeChatFerry-class projects are Windows hook-based and out of scope by design.
 
 Hand off to implementation with the subagent-driven loop: execute phases in order, one task per
 delegate run, with a review pass after Phases 1, 2/3, 5, and 6. Tasks are already sized for
-2–5-minute-equivalent chunks with exact paths and verification commands.
+2–5-minute-equivalent chunks with exact paths and verification commands. Phase 7 (multi-account)
+executes next, locally, one task per commit.
 
 
