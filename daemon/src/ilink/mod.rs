@@ -3,7 +3,52 @@
 //! unit test runs against a scripted fake server without TLS.
 
 pub mod errors;
+pub mod login;
 pub mod types;
+
+use std::time::Duration;
+
+use crate::net::client::{HttpResponse, Transport};
+use crate::net::headers::build_with_body;
+use crate::net::headers::IlinkHeaders;
+
+/// Execute a prepared request over the injected transport, mapping transport
+/// failures into [`crate::ilink::errors::IlinkError`].
+pub(crate) async fn send(
+    t: &dyn Transport,
+    req: http::Request<bytes::Bytes>,
+    timeout: Duration,
+) -> Result<HttpResponse, crate::ilink::errors::IlinkError> {
+    let url = req.uri().to_string();
+    let headers: Vec<(String, String)> = req
+        .headers()
+        .iter()
+        .map(|(k, v)| (k.as_str().to_string(), v.to_str().unwrap_or_default().to_string()))
+        .collect();
+    let resp = t
+        .request(
+            req.method().clone(),
+            &url,
+            &headers,
+            Some(req.body().clone()),
+            timeout,
+        )
+        .await?;
+    Ok(resp)
+}
+
+/// POST a JSON body built from the §Headers table plus `base_info`.
+pub(crate) async fn post_json<T: serde::de::DeserializeOwned>(
+    t: &dyn Transport,
+    base: &IlinkHeaders,
+    path: &str,
+    body: &impl serde::ser::Serialize,
+    timeout: Duration,
+) -> Result<T, crate::ilink::errors::IlinkError> {
+    let req = build_with_body(base, path, None, &serde_json::to_value(body)?);
+    let resp = send(t, req, timeout).await?;
+    Ok(serde_json::from_slice(&resp.body)?)
+}
 
 #[cfg(test)]
 pub(crate) mod testutil;

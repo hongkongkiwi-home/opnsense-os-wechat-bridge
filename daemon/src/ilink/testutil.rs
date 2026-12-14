@@ -41,6 +41,16 @@ pub enum Scripted {
     Io(String),
 }
 
+/// Block on a future using a current-thread tokio runtime (tests run without
+/// an ambient runtime; `enable_all` covers the timer used by sleep()).
+pub fn block_on<F: std::future::Future>(fut: F) -> F::Output {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("test runtime")
+        .block_on(fut)
+}
+
 pub struct FakeTransport {
     script: Mutex<VecDeque<Scripted>>,
     requests: Mutex<Vec<RecordedRequest>>,

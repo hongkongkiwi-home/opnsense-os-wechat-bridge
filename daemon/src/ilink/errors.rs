@@ -81,6 +81,12 @@ impl From<serde_json::Error> for IlinkError {
     }
 }
 
+impl From<std::io::Error> for IlinkError {
+    fn from(e: std::io::Error) -> Self {
+        IlinkError::Net(NetError::Io(e))
+    }
+}
+
 /// Classify one non-zero upstream code (§Task 1.2 matrix):
 /// `-14` → StaleSession; `-2` with a stale-session errmsg shape
 /// ("unknown error" / "prepare failed" / "context" / Chinese context
