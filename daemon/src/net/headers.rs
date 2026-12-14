@@ -44,7 +44,8 @@ pub struct IlinkHeaders {
     pub base_url: String,
     /// Bearer bot token; None before QR login.
     pub token: Option<String>,
-    /// "2.2.0" — base_info.channel_version.
+    /// "2.2.0" — base_info.channel_version (read inside BaseInfo::new()).
+    #[allow(dead_code)]
     pub channel_version: String,
 }
 
@@ -56,12 +57,14 @@ fn split_base(base_url: &str) -> (&str, &str) {
         .unwrap_or(("https", base_url))
 }
 
+#[allow(dead_code)] // GET builder kept alongside build_with_body (compat)
 fn default_body(channel_version: &str) -> serde_json::Value {
     serde_json::json!({"base_info": {"channel_version": channel_version}})
 }
 
 /// POST JSON request with the full §Protocol header table; body carries
 /// base_info only (callers use `build_with_body` for richer payloads).
+#[allow(dead_code)] // GET request builder (unused so far; QR polls use build_get)
 pub fn build(base: &IlinkHeaders, path: &str, query: Option<&str>) -> http::Request<bytes::Bytes> {
     build_with_body(base, path, query, &default_body(&base.channel_version))
 }

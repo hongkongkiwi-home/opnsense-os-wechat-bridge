@@ -1,0 +1,263 @@
+//! Canonical HTTP API (`/api/v1`): auth middleware, router, shared state.
+//!
+//! The API is a *consumer* of the Phase 2 engine: handlers clone the engine
+//! handle, drive its public methods and map [`crate::engine::outbound::SendResponse`]
+//! values onto HTTP in one place (`api::send`) so engine evolution stays local.
+
+pub mod auth;
+pub mod media;
+pub mod sse;
+
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Instant;
+
+use axum::response::{IntoResponse, Response};
+use axum::{http::StatusCode, routing::get, Json, Router};
+use serde_json::json;
+use tokio::sync::watch;
+
+use crate::config::Config;
+use crate::engine::Engine;
+use crate::net::client::Transport;
+use crate::webhook::WebhookDispatcher;
+
+#[cfg(test)]
+pub(crate) mod testutil;
+
+/// Aggregated daemon state shared by every handler. `engine`/`poll_ctl` are
+/// swapped on QR re-login / logout; everything else is fixed at startup.
+pub struct AppState {
+    pub cfg: Config,
+    /// Resolved API token (`WECHAT_TOKEN` or `<data_dir>/api-token`).
+    pub token: String,
+    /// §status uptime_s (task 3.2).
+    #[allow(dead_code)]
+    pub started_at: Instant,
+    /// Shared iLink transport (QR login + rebuilt engines; tasks 3.2/3.3).
+    #[allow(dead_code)]
+    pub transport: Arc<dyn Transport>,
+    /// Shared signed webhook dispatcher handle (one worker, cloned handles).
+    pub webhook: WebhookDispatcher,
+    /// Current engine, when a session is installed.
+    engine: Mutex<Option<Arc<Engine>>>,
+    /// Watch sender stopping the current poll loop (`true` = stop). A fresh
+    /// channel is minted per installed engine.
+    poll_ctl: Mutex<Option<watch::Sender<bool>>>,
+    /// SSE hub: ring + live fan-out for `/api/v1/events`.
+    pub sse: sse::Hub,
+}
+
+pub type SharedState = Arc<AppState>;
+
+/// Lock helper that survives a poisoned mutex (a panic in a handler must not
+/// take the whole API down; state fields are Option/atomic so a partially
+/// updated state is still consistent to read).
+pub(crate) fn lock_or_recover<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl AppState {
+    pub fn new(
+        cfg: Config,
+        token: String,
+        transport: Arc<dyn Transport>,
+        webhook: WebhookDispatcher,
+    ) -> Self {
+        Self {
+            cfg,
+            token,
+            started_at: Instant::now(),
+            transport,
+            webhook,
+            engine: Mutex::new(None),
+            poll_ctl: Mutex::new(None),
+            sse: sse::Hub::new(),
+        }
+    }
+
+    /// Clone the current engine handle (None until a session is installed).
+    #[allow(dead_code)] // task 3.2 status/qr handlers
+    pub fn engine(&self) -> Option<Arc<Engine>> {
+        lock_or_recover(&self.engine).clone()
+    }
+
+    /// Install an engine: stops any previous poller, persists the slot, and
+    /// spawns the poll loop + SSE pump on a fresh shutdown channel. Used by
+    /// main at startup and by the QR login flow.
+    pub fn install_engine(self: &Arc<Self>, engine: Arc<Engine>) {
+        self.remove_engine(false);
+        let (tx, rx) = watch::channel(false);
+        let pump_rx = rx.clone();
+        *lock_or_recover(&self.engine) = Some(engine.clone());
+        *lock_or_recover(&self.poll_ctl) = Some(tx);
+        self.sse.set_journal(engine.journal.clone());
+        tokio::spawn(engine.clone().run(rx));
+        tokio::spawn(sse::pump(engine, self.sse.clone(), pump_rx));
+    }
+
+    /// Stop the current poller. `notify` fans the logout event out through
+    /// the (still installed) engine first.
+    pub fn remove_engine(&self, notify: bool) {
+        if let Some(engine) = lock_or_recover(&self.engine).clone()
+            && notify
+        {
+            engine.notify_logout();
+        }
+        if let Some(tx) = lock_or_recover(&self.poll_ctl).take() {
+            let _ = tx.send(true);
+        }
+        *lock_or_recover(&self.engine) = None;
+    }
+
+    /// True while a poll loop is running (watch sender present and not fired).
+    #[allow(dead_code)] // task 3.2 status handler
+    pub fn poll_running(&self) -> bool {
+        lock_or_recover(&self.poll_ctl)
+            .as_ref()
+            .map(|tx| !*tx.borrow())
+            .unwrap_or(false)
+    }
+}
+
+/// The identical `{"ok":false,"error":…}` envelope (§Canonical API).
+pub(crate) fn err_body(error: impl std::fmt::Display) -> serde_json::Value {
+    json!({"ok": false, "error": error.to_string()})
+}
+
+#[allow(dead_code)] // task 3.2+ handlers
+pub(crate) fn err_resp(status: StatusCode, error: impl std::fmt::Display) -> Response {
+    (status, Json(err_body(error))).into_response()
+}
+
+/// Router: `/healthz`, `/ui`, `/media/*` and the whole `/api/v1` scope.
+/// CIDR applies to every route; the token check only to `/api/v1`.
+pub fn router(state: SharedState) -> Router {
+    let api = Router::new()
+        // Unknown /api/v1 paths still answer with the JSON envelope — and
+        // keep the router non-empty so the auth layer actually runs.
+        .fallback(|| async { err_resp(StatusCode::NOT_FOUND, "not found") })
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            auth::auth,
+        ));
+    Router::new()
+        .route("/healthz", get(healthz))
+        .route("/media/{*file}", get(media::serve))
+        .nest("/api/v1", api)
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            auth::cidr_check,
+        ))
+        .with_state(state)
+}
+
+async fn healthz() -> Response {
+    Json(json!({
+        "ok": true,
+        "version": env!("CARGO_PKG_VERSION"),
+    }))
+    .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::testutil::{self, spawn_app, test_state, TestClient, TEST_TOKEN};
+    use serde_json::Value;
+
+    /// Auth is the outermost `/api/v1` layer: a passing token reaches the
+    /// (not yet existing) route and yields 404; a failing token yields the
+    /// 401 envelope before routing. Both prove which layer answered.
+    async fn probe(cidr: &str, path: &str, token: Option<&str>) -> (u16, Value) {
+        let (state, dir, _fake) = test_state(cidr);
+        let addr = spawn_app(state).await;
+        let client = TestClient::new(addr);
+        let resp = client
+            .send(
+                axum::http::Method::GET,
+                path,
+                testutil::auth_headers(token),
+                None,
+            )
+            .await;
+        let v = resp.json();
+        std::fs::remove_dir_all(dir).ok();
+        (resp.status, v)
+    }
+
+    #[tokio::test]
+    async fn missing_token_is_unauthorized() {
+        let (status, body) = probe("", "/api/v1/status", None).await;
+        assert_eq!(status, 401);
+        assert_eq!(body["ok"], false);
+        assert_eq!(body["error"], "unauthorized");
+    }
+
+    #[tokio::test]
+    async fn wrong_token_is_unauthorized() {
+        let (status, body) = probe("", "/api/v1/status", Some("not-the-token-value")).await;
+        assert_eq!(status, 401);
+        assert_eq!(body["error"], "unauthorized");
+    }
+
+    #[tokio::test]
+    async fn bearer_header_is_accepted() {
+        let (status, _) = probe("", "/api/v1/status", Some(TEST_TOKEN)).await;
+        assert_eq!(status, 404, "past auth, route skeleton has no handlers yet");
+    }
+
+    #[tokio::test]
+    async fn x_api_token_header_is_accepted() {
+        let (state, dir, _fake) = test_state("");
+        let addr = spawn_app(state).await;
+        let client = TestClient::new(addr);
+        let resp = client
+            .send(
+                axum::http::Method::GET,
+                "/api/v1/status",
+                vec![("x-api-token".to_string(), TEST_TOKEN.to_string())],
+                None,
+            )
+            .await;
+        std::fs::remove_dir_all(dir).ok();
+        assert_eq!(resp.status, 404, "past auth");
+    }
+
+    #[tokio::test]
+    async fn query_token_is_accepted() {
+        let (status, _) = probe(
+            "",
+            &format!("/api/v1/status?token={TEST_TOKEN}&other=1"),
+            None,
+        )
+        .await;
+        assert_eq!(status, 404, "past auth");
+    }
+
+    #[tokio::test]
+    async fn cidr_deny_is_forbidden_even_on_open_routes() {
+        let (status, body) = probe("10.0.0.0/8", "/healthz", None).await;
+        assert_eq!(status, 403);
+        assert_eq!(body["ok"], false);
+        assert_eq!(body["error"], "forbidden");
+    }
+
+    #[tokio::test]
+    async fn cidr_allow_passes_healthz() {
+        let (status, body) = probe("127.0.0.0/8", "/healthz", None).await;
+        assert_eq!(status, 200);
+        assert_eq!(body["ok"], true);
+    }
+
+    #[tokio::test]
+    async fn media_route_is_unauthenticated_but_cidr_gated() {
+        // Loopback client with an allow-all list: file missing → 404 envelope.
+        let (status, body) = probe("", "/media/nope.bin", None).await;
+        assert_eq!(status, 404);
+        assert_eq!(body["error"], "media file not found");
+        // Same request from a non-allowed source address is impossible on
+        // loopback — the CIDR gate sits in front of /media (covered by
+        // cidr_deny on /healthz, same layer).
+    }
+}
+
+
