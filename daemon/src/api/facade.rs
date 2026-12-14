@@ -14,17 +14,21 @@
 use std::time::Duration;
 
 use axum::body::Bytes;
-use axum::extract::{ConnectInfo, Request, State};
+use axum::extract::{ConnectInfo, RawQuery, Request, State};
 use axum::http::StatusCode;
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
-use axum::routing::post;
+use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
 use hmac::{Hmac, Mac};
+use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
 use serde_json::{json, Value};
 use std::net::SocketAddr;
 
+use crate::engine::delivery::DeliveryStage;
+use crate::engine::outbound::{SendRequest, SendResponse};
 use crate::engine::Engine;
+use crate::net::headers::{build_get, build_with_body, IlinkHeaders, CHANNEL_VERSION};
 use crate::store::journal::Journal;
 
 use super::auth;
@@ -246,12 +250,346 @@ async fn hold_for_growth(
 pub fn router(state: SharedState) -> Router {
     Router::new()
         .route("/ilink/bot/getupdates", post(getupdates))
+        .route("/ilink/bot/sendmessage", post(sendmessage))
+        .route("/ilink/bot/getconfig", post(getconfig))
+        .route("/ilink/bot/sendtyping", post(sendtyping))
+        .route("/ilink/bot/getuploadurl", post(getuploadurl))
+        // openclaw paths (§iLink reference) + the plan's /ilink/msg/ alias.
+        .route("/ilink/bot/msg/notifystart", post(notify_noop))
+        .route("/ilink/bot/msg/notifystop", post(notify_noop))
+        .route("/ilink/msg/notifystart", post(notify_noop))
+        .route("/ilink/msg/notifystop", post(notify_noop))
+        .route("/ilink/bot/get_bot_qrcode", get(qr_code).post(qr_code))
+        .route(
+            "/ilink/bot/get_qrcode_status",
+            get(qr_status).post(qr_status),
+        )
         .fallback(|| async { facade_err(StatusCode::NOT_FOUND, "not found") })
+        .method_not_allowed_fallback(|| async {
+            facade_err(StatusCode::METHOD_NOT_ALLOWED, "method not allowed")
+        })
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             auth_layer,
         ))
         .with_state(state)
+}
+
+// ── sendmessage (§Task 6.3) ──────────────────────────────────────────────
+
+/// Map an engine send outcome onto the upstream wire shape. `message_id` is
+/// a STRING (§sendmessage wire); a buffered send answers `ret:0` with
+/// `errmsg:"buffered"` and NO message_id — the documented contract: facade
+/// clients treat a missing message_id as retryable.
+fn map_send(resp: &SendResponse) -> Value {
+    let sent = |id: u64| json!({"message_id": id.to_string(), "ret": 0, "errmsg": ""});
+    match resp {
+        SendResponse::Direct { message_id, .. } => sent(*message_id),
+        SendResponse::Buffered { .. } => json!({"ret": 0, "errmsg": "buffered"}),
+        SendResponse::AcceptedUnconfirmed => json!({"ret": 0, "errmsg": "unconfirmed"}),
+        SendResponse::Refused { blocked_reason } => json!({
+            "ret": -2,
+            "errmsg": format!(
+                "refused ({})",
+                super::send::blocked_reason_code(blocked_reason)
+            ),
+        }),
+        SendResponse::Failed { error } => json!({"ret": -2, "errmsg": error}),
+        SendResponse::IdempotencyConflict => json!({
+            "ret": -2,
+            "errmsg": "client_id was already used with a different payload",
+        }),
+        SendResponse::Replayed { stage, buffered } => match stage {
+            DeliveryStage::Direct { message_id }
+            | DeliveryStage::Confirmed { message_id }
+            | DeliveryStage::Pulled { message_id } => sent(*message_id),
+            DeliveryStage::Buffered { .. } => {
+                let _ = buffered;
+                json!({"ret": 0, "errmsg": "buffered"})
+            }
+            DeliveryStage::AcceptedUnconfirmed | DeliveryStage::Uncertain => {
+                json!({"ret": 0, "errmsg": "unconfirmed"})
+            }
+            DeliveryStage::Discarded => json!({
+                "ret": -2,
+                "errmsg": "request was previously refused or discarded",
+            }),
+            DeliveryStage::Failed { error } => json!({"ret": -2, "errmsg": error}),
+        },
+    }
+}
+
+/// POST /ilink/bot/sendmessage — accept the upstream envelope verbatim,
+/// translate to the engine outbound path (10-limit buffering, client_id as
+/// the engine idempotency key, per-contact single-flight, context_token
+/// substituted from contacts). `message_type`/`message_state` are
+/// normalized upstream-side; only text items are supported (media clients
+/// upload via getuploadurl themselves — see docs/facade.md).
+pub async fn sendmessage(
+    State(state): State<SharedState>,
+    Extension(_caller): Extension<Caller>,
+    bytes: Bytes,
+) -> Response {
+    let Some(engine) = state.engine() else {
+        return facade_err(StatusCode::SERVICE_UNAVAILABLE, "not logged in");
+    };
+    let body = parse_body(&bytes);
+    let msg = body.get("msg").unwrap_or(&Value::Null);
+    let to = msg
+        .get("to_user_id")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if to.is_empty() {
+        return (StatusCode::OK, Json(json!({"ret": -2, "errmsg": "missing to_user_id"})))
+            .into_response();
+    }
+    let mut texts: Vec<&str> = Vec::new();
+    let mut media_items = 0usize;
+    for item in msg
+        .get("item_list")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        if item.get("type").and_then(Value::as_i64)
+            == Some(crate::ilink::types::item_type::TEXT)
+        {
+            if let Some(text) = item
+                .pointer("/text_item/text")
+                .and_then(Value::as_str)
+                .filter(|t| !t.is_empty())
+            {
+                texts.push(text);
+            }
+        } else {
+            media_items += 1;
+        }
+    }
+    if media_items > 0 {
+        return (StatusCode::OK, Json(json!({
+            "ret": -2,
+            "errmsg": "media items are not supported on the facade send path; \
+                       upload via /ilink/bot/getuploadurl and send through the canonical API",
+        })))
+        .into_response();
+    }
+    if texts.is_empty() {
+        return (
+            StatusCode::OK,
+            Json(json!({"ret": -2, "errmsg": "empty item_list (no text_item)"})),
+        )
+            .into_response();
+    }
+    let text = texts.join("\n");
+    let client_id = msg
+        .get("client_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|c| !c.is_empty());
+    let resp = engine
+        .send_text(SendRequest {
+            to_query: &to,
+            text: &text,
+            source: "facade",
+            request_id: client_id,
+            allow_buffer: true,
+        })
+        .await;
+    (StatusCode::OK, Json(map_send(&resp))).into_response()
+}
+
+// ── Upstream passthroughs (§Task 6.3) ────────────────────────────────────
+
+/// Forward a client body verbatim to an upstream path over the session
+/// transport, answering the upstream JSON verbatim (clients compare `ret`).
+/// Session-absent → 503; transport failure → 502, both in the facade
+/// envelope.
+async fn forward_json(
+    state: &SharedState,
+    path: &str,
+    body: Value,
+    timeout: Duration,
+) -> Response {
+    let Some(engine) = state.engine() else {
+        return facade_err(StatusCode::SERVICE_UNAVAILABLE, "not logged in");
+    };
+    let req = build_with_body(&engine.headers, path, None, &body);
+    match crate::ilink::send(&*state.transport, req, timeout).await {
+        Ok(resp) => {
+            let value: Value = serde_json::from_slice(&resp.body).unwrap_or_else(|_| {
+                json!({"ret": -1, "errmsg": "upstream returned a non-JSON body"})
+            });
+            (StatusCode::OK, Json(value)).into_response()
+        }
+        Err(e) => facade_err(StatusCode::BAD_GATEWAY, e),
+    }
+}
+
+/// POST /ilink/bot/getconfig — typing ticket fetch (per bot session; the
+/// bridge's session is the bot session).
+pub async fn getconfig(
+    State(state): State<SharedState>,
+    Extension(_caller): Extension<Caller>,
+    bytes: Bytes,
+) -> Response {
+    forward_json(
+        &state,
+        "/ilink/bot/getconfig",
+        parse_body(&bytes),
+        crate::ilink::typing::TYPING_TIMEOUT,
+    )
+    .await
+}
+
+/// POST /ilink/bot/sendtyping — typing status with the client's ticket.
+pub async fn sendtyping(
+    State(state): State<SharedState>,
+    Extension(_caller): Extension<Caller>,
+    bytes: Bytes,
+) -> Response {
+    forward_json(
+        &state,
+        "/ilink/bot/sendtyping",
+        parse_body(&bytes),
+        crate::ilink::typing::TYPING_TIMEOUT,
+    )
+    .await
+}
+
+/// POST /ilink/bot/getuploadurl — verbatim passthrough: the client uploads
+/// to the CDN directly afterwards (§Task 6.3, no response rewriting — the
+/// hex-string aeskey form is what clients send and expect back).
+pub async fn getuploadurl(
+    State(state): State<SharedState>,
+    Extension(_caller): Extension<Caller>,
+    bytes: Bytes,
+) -> Response {
+    forward_json(
+        &state,
+        "/ilink/bot/getuploadurl",
+        parse_body(&bytes),
+        crate::ilink::media::UPLOAD_URL_TIMEOUT,
+    )
+    .await
+}
+
+// ── Notify + QR (§Task 6.3) ──────────────────────────────────────────────
+
+/// POST /ilink/msg/notifystart|notifystop (and the /ilink/bot/msg/ alias) —
+/// openclaw-only lifecycle pings with no upstream counterpart: `{ret:0}`.
+pub async fn notify_noop() -> Response {
+    (StatusCode::OK, Json(json!({"ret": 0, "errmsg": ""}))).into_response()
+}
+
+/// The QR gate: while the bridge is logged in the QR endpoints answer 409 —
+/// clients must use `POST /api/v1/ilink/apps` instead of logging in.
+fn qr_gate(state: &SharedState) -> Result<(), Response> {
+    if state.engine().is_some() {
+        return Err((
+            StatusCode::CONFLICT,
+            Json(json!({
+                "ret": -1,
+                "errmsg": "already logged in via bridge; use POST /api/v1/ilink/apps",
+            })),
+        )
+            .into_response());
+    }
+    Ok(())
+}
+
+/// One `key=value` pair from a raw query string (find_map scan; percent-
+/// decoded, trimmed, empty → None). Same shape as the auth query helper.
+fn query_param(query: &str, key: &str) -> Option<String> {
+    query.split('&').find_map(|pair| {
+        let (k, v) = pair.split_once('=')?;
+        if k != key {
+            return None;
+        }
+        let decoded = percent_encoding::percent_decode_str(v).decode_utf8().ok()?;
+        let trimmed = decoded.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_string())
+    })
+}
+
+/// GET/POST /ilink/bot/get_bot_qrcode — 409 when logged in; otherwise a
+/// rare-path verbatim proxy of the real upstream endpoint (pre-login, no
+/// bearer, `bot_type=3` hermes/muse style; openclaw's bind-to-other-owner
+/// POST body has no counterpart here).
+pub async fn qr_code(
+    State(state): State<SharedState>,
+    Extension(_caller): Extension<Caller>,
+    RawQuery(query): RawQuery,
+    _bytes: Bytes,
+) -> Response {
+    if let Err(resp) = qr_gate(&state) {
+        return resp;
+    }
+    let pass_query = query
+        .as_deref()
+        .filter(|q| !q.trim().is_empty())
+        .unwrap_or("bot_type=3")
+        .to_string();
+    let headers = IlinkHeaders {
+        base_url: state.cfg.ilink_base_url.clone(),
+        token: None,
+        channel_version: CHANNEL_VERSION.into(),
+    };
+    let req = build_get(&headers, "/ilink/bot/get_bot_qrcode", Some(&pass_query));
+    match crate::ilink::send(&*state.transport, req, crate::ilink::login::QR_POLL_TIMEOUT).await {
+        Ok(resp) => {
+            let value: Value = serde_json::from_slice(&resp.body).unwrap_or_else(|_| {
+                json!({"ret": -1, "errmsg": "upstream returned a non-JSON body"})
+            });
+            (StatusCode::OK, Json(value)).into_response()
+        }
+        Err(e) => facade_err(StatusCode::BAD_GATEWAY, e),
+    }
+}
+
+/// GET/POST /ilink/bot/get_qrcode_status — 409 when logged in; otherwise
+/// proxy the poll (35 s long poll upstream; a transport timeout answers 504
+/// — clients already treat unrecognized responses as "keep waiting").
+pub async fn qr_status(
+    State(state): State<SharedState>,
+    Extension(_caller): Extension<Caller>,
+    RawQuery(query): RawQuery,
+    _bytes: Bytes,
+) -> Response {
+    if let Err(resp) = qr_gate(&state) {
+        return resp;
+    }
+    let raw = query.as_deref().unwrap_or("");
+    let Some(qrcode) = query_param(raw, "qrcode") else {
+        return facade_err(StatusCode::BAD_REQUEST, "qrcode required");
+    };
+    const QR_QUERY_SET: &AsciiSet = NON_ALPHANUMERIC;
+    let mut pass_query = format!("qrcode={}", utf8_percent_encode(&qrcode, QR_QUERY_SET));
+    if let Some(pin) = query_param(raw, "verify_code") {
+        pass_query.push_str(&format!(
+            "&verify_code={}",
+            utf8_percent_encode(&pin, QR_QUERY_SET)
+        ));
+    }
+    let headers = IlinkHeaders {
+        base_url: state.cfg.ilink_base_url.clone(),
+        token: None,
+        channel_version: CHANNEL_VERSION.into(),
+    };
+    let req = build_get(&headers, "/ilink/bot/get_qrcode_status", Some(&pass_query));
+    match crate::ilink::send(&*state.transport, req, crate::ilink::login::QR_POLL_TIMEOUT).await {
+        Ok(resp) => {
+            let value: Value = serde_json::from_slice(&resp.body).unwrap_or_else(|_| {
+                json!({"ret": -1, "errmsg": "upstream returned a non-JSON body"})
+            });
+            (StatusCode::OK, Json(value)).into_response()
+        }
+        Err(crate::ilink::errors::IlinkError::Timeout) => {
+            facade_err(StatusCode::GATEWAY_TIMEOUT, "upstream long poll timed out")
+        }
+        Err(e) => facade_err(StatusCode::BAD_GATEWAY, e),
+    }
 }
 
 #[cfg(test)]
@@ -261,18 +599,19 @@ mod tests {
         self, build_engine, journal_append, set_engine, spawn_app, test_state, TestClient,
         TEST_TOKEN,
     };
-    use std::path::PathBuf;
 
     /// State with an engine installed, a short facade hold and one app
     /// ("hermes") registered. Returns the pieces tests touch.
+    #[allow(clippy::type_complexity)]
     async fn facade_app() -> (
         std::sync::Arc<crate::engine::Engine>,
         SharedState,
-        PathBuf,
+        std::path::PathBuf,
         SocketAddr,
         String, // app token
+        std::sync::Arc<crate::ilink::testutil::FakeTransport>,
     ) {
-        let (state, dir, _fake) = test_state("");
+        let (state, dir, fake) = test_state("");
         let engine = build_engine(&state, "acct@im.wechat");
         set_engine(&state, engine.clone());
         state.facade_hold_ms.store(300, std::sync::atomic::Ordering::Relaxed);
@@ -289,7 +628,7 @@ mod tests {
             .as_str()
             .unwrap()
             .to_string();
-        (engine, state, dir, addr, token)
+        (engine, state, dir, addr, token, fake)
     }
 
     fn bearer(token: &str) -> Vec<(String, String)> {
@@ -312,9 +651,51 @@ mod tests {
         (resp.status, resp.json())
     }
 
+    /// POST a facade path with the app token and a JSON body.
+    async fn post_facade(
+        addr: SocketAddr,
+        token: &str,
+        path: &str,
+        body: Value,
+    ) -> (u16, Value) {
+        let resp = TestClient::new(addr)
+            .send(
+                axum::http::Method::POST,
+                path,
+                bearer(token),
+                Some(Bytes::from(body.to_string())),
+            )
+            .await;
+        (resp.status, resp.json())
+    }
+
+    /// GET a facade path with the app token (query string appended).
+    async fn get_facade(addr: SocketAddr, token: &str, path: &str) -> (u16, Value) {
+        let resp = TestClient::new(addr)
+            .send(axum::http::Method::GET, path, bearer(token), None)
+            .await;
+        (resp.status, resp.json())
+    }
+
+    /// The §sendmessage upstream envelope hermes/openclaw/muse put on the wire.
+    fn send_envelope(to: &str, text: &str, client_id: &str, context_token: Option<&str>) -> Value {
+        let mut msg = json!({
+            "from_user_id": "",
+            "to_user_id": to,
+            "client_id": client_id,
+            "message_type": 2,
+            "message_state": 2,
+            "item_list": [{"type": 1, "text_item": {"text": text}}],
+        });
+        if let Some(ctx) = context_token {
+            msg["context_token"] = json!(ctx);
+        }
+        json!({"msg": msg, "base_info": {"channel_version": "2.2.0"}})
+    }
+
     #[tokio::test]
     async fn two_apps_have_independent_cursors() {
-        let (engine, state, dir, addr, token1) = facade_app().await;
+        let (engine, state, dir, addr, token1, _fake) = facade_app().await;
         let client = TestClient::new(addr);
         let token2 = client
             .post_json(
@@ -355,7 +736,7 @@ mod tests {
 
     #[tokio::test]
     async fn payloads_are_verbatim_raw_with_seq() {
-        let (engine, _state, dir, addr, token) = facade_app().await;
+        let (engine, _state, dir, addr, token, _fake) = facade_app().await;
         let m = testutil::test_message("peer@im.wechat", "hi", 1002);
         let mut raw = serde_json::to_value(&m).unwrap();
         raw["zz_facade_probe"] = json!(7); // unknown upstream field
@@ -376,7 +757,7 @@ mod tests {
 
     #[tokio::test]
     async fn unknown_and_tampered_bufs_replay_from_seq_zero() {
-        let (engine, _state, dir, addr, token) = facade_app().await;
+        let (engine, _state, dir, addr, token, _fake) = facade_app().await;
         journal_append(&engine, "peer@im.wechat", "one", 1003);
         journal_append(&engine, "peer@im.wechat", "two", 1004);
         // First poll consumes both and mints a cursor at seq 2.
@@ -400,7 +781,7 @@ mod tests {
 
     #[tokio::test]
     async fn quiet_poll_holds_then_echoes_the_cursor() {
-        let (engine, _state, dir, addr, token) = facade_app().await; // hold = 300 ms
+        let (engine, _state, dir, addr, token, _fake) = facade_app().await; // hold = 300 ms
         journal_append(&engine, "peer@im.wechat", "old", 1005);
         let (_s, v) = poll(addr, &token, None).await;
         let buf = v["get_updates_buf"].as_str().unwrap().to_string();
@@ -421,7 +802,7 @@ mod tests {
 
     #[tokio::test]
     async fn bot_echoes_never_replay() {
-        let (engine, _state, dir, addr, token) = facade_app().await;
+        let (engine, _state, dir, addr, token, _fake) = facade_app().await;
         // message_type 2 = own bot echo: journaled defensively, filtered out.
         let mut m = testutil::test_message("acct@im.wechat", "echo", 1006);
         m.message_type = Some(crate::ilink::types::message_type::BOT);
@@ -434,7 +815,7 @@ mod tests {
 
     #[tokio::test]
     async fn auth_accepts_app_and_main_tokens_only() {
-        let (_engine, _state, dir, addr, token) = facade_app().await;
+        let (_engine, _state, dir, addr, _token, _fake) = facade_app().await;
         // No token → 401 with the facade envelope.
         let (s, v) = poll(addr, "", None).await;
         assert_eq!(s, 401);
@@ -474,5 +855,237 @@ mod tests {
         assert_eq!(decode_buf(token, "hermes", Some("wbj1.9.00000000")), None);
         assert_eq!(decode_buf(token, "hermes", Some("legacy-buf")), None);
         assert_eq!(decode_buf(token, "hermes", Some("wbj1.x.00000000")), None);
+    }
+
+    #[tokio::test]
+    async fn sendmessage_translates_envelope_through_the_engine() {
+        let (engine, _state, dir, addr, token, fake) = facade_app().await;
+        // A known contact with a fresh context token (learned inbound).
+        engine
+            .contacts
+            .on_inbound("peer@im.wechat", Some("Peer"), None, Some("CTX1"))
+            .unwrap();
+        fake.push_ok(&json!({"message_id": 4242, "ret": 0}));
+        let (s, v) = post_facade(
+            addr,
+            &token,
+            "/ilink/bot/sendmessage",
+            // Client omits context_token entirely (§wire: never null).
+            send_envelope("peer@im.wechat", "hello", "cid-77", None),
+        )
+        .await;
+        assert_eq!(s, 200, "{v}");
+        assert_eq!(v["ret"], 0);
+        assert_eq!(v["errmsg"], "");
+        assert_eq!(v["message_id"], "4242", "message_id is a STRING on the wire");
+        // The upstream envelope: contact context_token substituted, target
+        // preserved, sent through the engine's sendmessage path.
+        let req = fake.last_request();
+        assert!(req.url.ends_with("/ilink/bot/sendmessage"), "{}", req.url);
+        let body = req.body_json();
+        assert_eq!(body["msg"]["to_user_id"], "peer@im.wechat");
+        assert_eq!(body["msg"]["context_token"], "CTX1", "substituted from contacts");
+        assert_eq!(body["msg"]["message_type"], 2, "normalized to BOT");
+        assert_eq!(body["msg"]["item_list"][0]["text_item"]["text"], "hello");
+        let sends_after_first = fake.request_count();
+
+        // client_id passthrough = engine idempotency: the SAME envelope is a
+        // replay — same wire answer, no second upstream call.
+        let (s2, v2) = post_facade(
+            addr,
+            &token,
+            "/ilink/bot/sendmessage",
+            send_envelope("peer@im.wechat", "hello", "cid-77", None),
+        )
+        .await;
+        assert_eq!(s2, 200);
+        assert_eq!(v2, v, "replay returns the original outcome");
+        assert_eq!(fake.request_count(), sends_after_first, "no re-send");
+
+        // A fresh client_id sends again.
+        fake.push_ok(&json!({"message_id": 4243, "ret": 0}));
+        let (_s, v3) = post_facade(
+            addr,
+            &token,
+            "/ilink/bot/sendmessage",
+            send_envelope("peer@im.wechat", "again", "cid-78", Some("CTX1")),
+        )
+        .await;
+        assert_eq!(v3["message_id"], "4243");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn buffered_send_answers_without_message_id() {
+        let (engine, _state, dir, addr, token, _fake) = facade_app().await;
+        engine
+            .contacts
+            .on_inbound("peer@im.wechat", Some("Peer"), None, Some("CTX1"))
+            .unwrap();
+        // Burn the 10-message quota: the next send must buffer, not send.
+        use crate::store::contacts::DeliveryStatus;
+        engine
+            .contacts
+            .record_sends("peer@im.wechat", DeliveryStatus::Normal, 10)
+            .unwrap();
+        let (s, v) = post_facade(
+            addr,
+            &token,
+            "/ilink/bot/sendmessage",
+            send_envelope("peer@im.wechat", "queued", "cid-90", None),
+        )
+        .await;
+        assert_eq!(s, 200);
+        assert_eq!(v["ret"], 0);
+        assert_eq!(v["errmsg"], "buffered");
+        assert!(v.get("message_id").is_none(), "no message_id when buffered: {v}");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn sendmessage_rejects_bad_targets_and_media_items() {
+        let (_engine, _state, dir, addr, token, _fake) = facade_app().await;
+        // Unknown contact → engine Failed → ret -2.
+        let (s, v) = post_facade(
+            addr,
+            &token,
+            "/ilink/bot/sendmessage",
+            send_envelope("stranger@im.wechat", "hi", "cid-1", None),
+        )
+        .await;
+        assert_eq!(s, 200);
+        assert_eq!(v["ret"], -2);
+        // Media item → documented refusal.
+        let mut env = send_envelope("peer@im.wechat", "hi", "cid-2", None);
+        env["msg"]["item_list"][0] = json!({"type": 2, "image_item": {"mid_size": 10}});
+        let (_s, v2) = post_facade(addr, &token, "/ilink/bot/sendmessage", env).await;
+        assert_eq!(v2["ret"], -2);
+        assert!(v2["errmsg"].as_str().unwrap().contains("media"));
+        // Missing to_user_id → ret -2.
+        let mut env3 = send_envelope("", "hi", "cid-3", None);
+        env3["msg"]["to_user_id"] = json!("");
+        let (_s, v3) = post_facade(addr, &token, "/ilink/bot/sendmessage", env3).await;
+        assert_eq!(v3["ret"], -2);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn typing_and_upload_pass_through_verbatim() {
+        let (_engine, _state, dir, addr, token, fake) = facade_app().await;
+        // sendtyping: forwarded verbatim; upstream answer passed back.
+        fake.push_ok(&json!({"ret": 0, "errmsg": ""}));
+        let typing_req = json!({
+            "ilink_user_id": "peer@im.wechat",
+            "typing_ticket": "TICKET=",
+            "status": 1,
+            "base_info": {"channel_version": "2.2.0"},
+        });
+        let (s, v) = post_facade(addr, &token, "/ilink/bot/sendtyping", typing_req.clone()).await;
+        assert_eq!(s, 200);
+        assert_eq!(v["ret"], 0);
+        let req = fake.last_request();
+        assert!(req.url.ends_with("/ilink/bot/sendtyping"), "{}", req.url);
+        assert_eq!(req.body_json(), typing_req, "body forwarded verbatim");
+
+        // getuploadurl: verbatim passthrough (client uploads to CDN itself).
+        fake.push_ok(&json!({
+            "upload_param": "up",
+            "upload_full_url": "https://novac2c.cdn.weixin.qq.com/c2c/upload",
+            "ret": 0,
+        }));
+        let upload_req = json!({
+            "filekey": "0123456789abcdef0123456789abcdef",
+            "media_type": 1,
+            "to_user_id": "peer@im.wechat",
+            "rawsize": 10, "rawfilemd5": "abc", "filesize": 16,
+            "no_need_thumb": true,
+            "aeskey": "0123456789abcdef0123456789abcdef",
+            "base_info": {"channel_version": "2.2.0"},
+        });
+        let (s, v) = post_facade(addr, &token, "/ilink/bot/getuploadurl", upload_req).await;
+        assert_eq!(s, 200);
+        assert_eq!(v["upload_param"], "up", "upstream answer verbatim");
+        assert_eq!(v["upload_full_url"], "https://novac2c.cdn.weixin.qq.com/c2c/upload");
+        assert!(fake.last_request().url.ends_with("/ilink/bot/getuploadurl"));
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn notify_endpoints_are_noops() {
+        let (_engine, _state, dir, addr, token, fake) = facade_app().await;
+        let before = fake.request_count();
+        for path in [
+            "/ilink/bot/msg/notifystart",
+            "/ilink/bot/msg/notifystop",
+            "/ilink/msg/notifystart",
+            "/ilink/msg/notifystop",
+        ] {
+            let (s, v) = post_facade(addr, &token, path, json!({"base_info": {}})).await;
+            assert_eq!(s, 200, "{path}");
+            assert_eq!(v["ret"], 0, "{path}");
+        }
+        assert_eq!(fake.request_count(), before, "no upstream calls");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn qr_endpoints_conflict_while_logged_in() {
+        let (_engine, _state, dir, addr, token, fake) = facade_app().await;
+        for path in ["/ilink/bot/get_bot_qrcode", "/ilink/bot/get_qrcode_status"] {
+            let (s, v) = get_facade(addr, &token, path).await;
+            assert_eq!(s, 409, "{path}");
+            assert_eq!(v["ret"], -1);
+            assert_eq!(
+                v["errmsg"],
+                "already logged in via bridge; use POST /api/v1/ilink/apps"
+            );
+            // POST answers the same (openclaw style).
+            let (s2, v2) = post_facade(addr, &token, path, json!({"local_token_list": []})).await;
+            assert_eq!(s2, 409, "{path}");
+            assert_eq!(v2["ret"], -1);
+        }
+        assert_eq!(fake.request_count(), 0, "no upstream calls while logged in");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn qr_endpoints_proxy_when_not_logged_in() {
+        let (state, dir, fake) = test_state("");
+        state.facade_hold_ms.store(50, std::sync::atomic::Ordering::Relaxed);
+        let addr = spawn_app(state.clone()).await;
+        fake.push_ok(&json!({
+            "ret": 0,
+            "qrcode": "qid-1",
+            "qrcode_img_content": "https://liteapp.weixin.qq.com/q/qid-1",
+        }));
+        let (s, v) = get_facade(addr, TEST_TOKEN, "/ilink/bot/get_bot_qrcode?bot_type=3").await;
+        assert_eq!(s, 200);
+        assert_eq!(v["qrcode"], "qid-1", "upstream body verbatim");
+        let req = fake.last_request();
+        assert!(req.url.contains("bot_type=3"), "{}", req.url);
+        assert!(req.header("authorization").is_none(), "pre-login: no bearer");
+
+        // Missing qrcode on status → 400 envelope.
+        let (s2, v2) = get_facade(addr, TEST_TOKEN, "/ilink/bot/get_qrcode_status").await;
+        assert_eq!(s2, 400);
+        assert_eq!(v2["errmsg"], "qrcode required");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn send_without_session_answers_the_facade_envelope() {
+        let (state, dir, _fake) = test_state("");
+        let addr = spawn_app(state.clone()).await;
+        let (s, v) = post_facade(
+            addr,
+            TEST_TOKEN,
+            "/ilink/bot/sendmessage",
+            send_envelope("peer@im.wechat", "hi", "cid-1", None),
+        )
+        .await;
+        assert_eq!(s, 503);
+        assert_eq!(v["ret"], -1);
+        assert_eq!(v["errmsg"], "not logged in");
+        std::fs::remove_dir_all(dir).ok();
     }
 }
