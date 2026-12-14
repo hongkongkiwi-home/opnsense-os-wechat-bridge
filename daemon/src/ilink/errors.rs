@@ -70,6 +70,7 @@ impl From<NetError> for IlinkError {
     fn from(e: NetError) -> Self {
         match e {
             NetError::Timeout => IlinkError::Timeout,
+            NetError::BodyTooLarge(n) => IlinkError::TooLarge(n),
             other => IlinkError::Net(other),
         }
     }

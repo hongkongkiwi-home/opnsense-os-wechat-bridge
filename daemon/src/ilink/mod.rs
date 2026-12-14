@@ -17,11 +17,22 @@ use crate::net::headers::build_with_body;
 use crate::net::headers::IlinkHeaders;
 
 /// Execute a prepared request over the injected transport, mapping transport
-/// failures into [`crate::ilink::errors::IlinkError`].
+/// failures into [`crate::ilink::errors::IlinkError`]. No response size cap.
 pub(crate) async fn send(
     t: &dyn Transport,
     req: http::Request<bytes::Bytes>,
     timeout: Duration,
+) -> Result<HttpResponse, crate::ilink::errors::IlinkError> {
+    send_capped(t, req, timeout, None).await
+}
+
+/// Like [`send`], but responses over `max_body` bytes are rejected before the
+/// body is buffered (Content-Length check) and re-checked after collection.
+pub(crate) async fn send_capped(
+    t: &dyn Transport,
+    req: http::Request<bytes::Bytes>,
+    timeout: Duration,
+    max_body: Option<usize>,
 ) -> Result<HttpResponse, crate::ilink::errors::IlinkError> {
     let url = req.uri().to_string();
     let headers: Vec<(String, String)> = req
@@ -36,6 +47,7 @@ pub(crate) async fn send(
             &headers,
             Some(req.body().clone()),
             timeout,
+            max_body,
         )
         .await?;
     Ok(resp)

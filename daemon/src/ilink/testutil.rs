@@ -133,6 +133,7 @@ impl Transport for FakeTransport {
         headers: &[(String, String)],
         body: Option<Bytes>,
         _timeout: std::time::Duration,
+        _max_body: Option<usize>,
     ) -> BoxFuture<'_, Result<HttpResponse, NetError>> {
         let sent_at = std::time::Instant::now();
         self.requests.lock().unwrap().push(RecordedRequest {

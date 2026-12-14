@@ -36,6 +36,16 @@ pub struct Credentials {
     pub base_url: String,
 }
 
+/// A confirmed/binded response must carry both ids; missing or empty is an
+/// upstream error, never a silent "" default.
+fn required_id(v: Option<String>, what: &str) -> Result<String, IlinkError> {
+    v.filter(|s| !s.trim().is_empty())
+        .ok_or(IlinkError::Upstream {
+            code: -1,
+            errmsg: format!("login response without {what}"),
+        })
+}
+
 /// One step of the QR state machine.
 #[derive(Debug, Clone, PartialEq)]
 pub enum QrEvent {
@@ -147,8 +157,8 @@ impl QrLogin {
                 })?;
                 Ok(QrEvent::Confirmed(Credentials {
                     token,
-                    bot_id: body.ilink_bot_id.unwrap_or_default(),
-                    user_id: body.ilink_user_id.unwrap_or_default(),
+                    bot_id: required_id(body.ilink_bot_id, "ilink_bot_id")?,
+                    user_id: required_id(body.ilink_user_id, "ilink_user_id")?,
                     base_url: body.baseurl.unwrap_or_else(|| self.base_url.clone()),
                 }))
             }
@@ -158,8 +168,8 @@ impl QrLogin {
                 match body.bot_token {
                     Some(token) => Ok(QrEvent::AlreadyBound(Credentials {
                         token,
-                        bot_id: body.ilink_bot_id.unwrap_or_default(),
-                        user_id: body.ilink_user_id.unwrap_or_default(),
+                        bot_id: required_id(body.ilink_bot_id, "ilink_bot_id")?,
+                        user_id: required_id(body.ilink_user_id, "ilink_user_id")?,
                         base_url: body.baseurl.unwrap_or_else(|| self.base_url.clone()),
                     })),
                     None => Err(IlinkError::Upstream {
@@ -192,7 +202,14 @@ impl QrLogin {
                     qr_url: self.qr_url.clone(),
                 })
             }
-            // "wait", "scaned", unknown spellings → keep polling (muse).
+            // "wait", "scaned", unrecognized spellings → keep polling (muse).
+            // "canceled" is terminal: the login was rejected on the phone —
+            // fail fast instead of polling to the deadline (muse
+            // LOGIN_FAILED:canceled).
+            Some("canceled") => Err(IlinkError::Upstream {
+                code: -1,
+                errmsg: "login canceled".into(),
+            }),
             _ => Ok(QrEvent::Waiting),
         }
     }
@@ -222,7 +239,20 @@ impl QrLogin {
             if Instant::now() >= deadline {
                 return Ok(QrOutcome::Deadline);
             }
-            match self.poll(t, verify_code.as_deref()).await? {
+            let event = match self.poll(t, verify_code.as_deref()).await {
+                Ok(ev) => ev,
+                // Transient transport/parse hiccups during the login window
+                // soft-retry after the poll pause (muse except-continue);
+                // only the deadline (checked at the loop top) bounds them.
+                Err(e @ (IlinkError::Net(_) | IlinkError::Json(_))) => {
+                    log::warn!("qr status poll failed ({e}); retrying");
+                    tokio::time::sleep(self.poll_pause).await;
+                    continue;
+                }
+                // Upstream rejections (canceled, missing ids, …) fail fast.
+                Err(e) => return Err(e),
+            };
+            match event {
                 QrEvent::Waiting | QrEvent::Redirected(_) | QrEvent::Refreshed { .. } => {
                     tokio::time::sleep(self.poll_pause).await;
                 }
@@ -486,5 +516,89 @@ mod tests {
         login.poll_pause = Duration::from_millis(1);
         let ev = block_on(login.poll(&t, None)).unwrap();
         assert_eq!(ev, QrEvent::Waiting);
+    }
+
+    #[test]
+    fn confirmed_without_ids_is_an_upstream_error() {
+        let start = json_resp(&serde_json::json!({"ret":0,"qrcode":"qr-tok-1","qrcode_img_content":"u"}));
+        // Missing ilink_bot_id.
+        let t = FakeTransport::new(vec![
+            start.clone(),
+            json_resp(&serde_json::json!({"status":"confirmed","bot_token":"tok-9","ilink_user_id":"user-7"})),
+        ]);
+        let mut login = block_on(QrLogin::start(&t, BASE)).unwrap();
+        login.poll_pause = Duration::from_millis(1);
+        let err = block_on(login.poll(&t, None)).unwrap_err();
+        assert!(
+            matches!(err, IlinkError::Upstream { .. }),
+            "missing bot id must error, got {err:?}"
+        );
+        // Empty ilink_user_id is the same failure.
+        let t2 = FakeTransport::new(vec![
+            start,
+            json_resp(&serde_json::json!({"status":"confirmed","bot_token":"tok-9","ilink_bot_id":"bot-7","ilink_user_id":"  "})),
+        ]);
+        let mut login2 = block_on(QrLogin::start(&t2, BASE)).unwrap();
+        login2.poll_pause = Duration::from_millis(1);
+        assert!(block_on(login2.poll(&t2, None)).is_err());
+        // And a binded_redirect without ids must not produce "" creds either.
+        let t3 = FakeTransport::new(vec![
+            json_resp(&serde_json::json!({"ret":0,"qrcode":"qr-tok-1","qrcode_img_content":"u"})),
+            json_resp(&serde_json::json!({"status":"binded_redirect","bot_token":"tok-b","ilink_bot_id":"bot-b"})),
+        ]);
+        let mut login3 = block_on(QrLogin::start(&t3, BASE)).unwrap();
+        login3.poll_pause = Duration::from_millis(1);
+        assert!(block_on(login3.poll(&t3, None)).is_err());
+    }
+
+    #[test]
+    fn canceled_status_fails_fast() {
+        let t = FakeTransport::new(vec![
+            json_resp(&serde_json::json!({"ret":0,"qrcode":"qr-tok-1","qrcode_img_content":"u"})),
+            json_resp(&serde_json::json!({"status":"canceled"})),
+        ]);
+        let mut login = block_on(QrLogin::start(&t, BASE)).unwrap();
+        login.poll_pause = Duration::from_millis(1);
+        // The blocking driver aborts immediately (one extra request, no
+        // pause-until-deadline).
+        let out = block_on(login.run(
+            &t,
+            None,
+            "https://novac2c.cdn.weixin.qq.com/c2c",
+            None,
+            Instant::now() + Duration::from_secs(60),
+        ));
+        assert!(out.is_err(), "canceled must fail fast");
+        assert_eq!(t.request_count(), 2);
+    }
+
+    #[test]
+    fn transient_poll_errors_soft_retry_until_confirm() {
+        let t = FakeTransport::new(vec![
+            json_resp(&serde_json::json!({"ret":0,"qrcode":"qr-tok-1","qrcode_img_content":"u"})),
+            // Transient transport failure then a parse failure → retried.
+            Scripted::Io("connection reset".into()),
+            // Body is not JSON → transient parse failure → retried.
+            Scripted::Resp(HttpResponse {
+                status: 200,
+                headers: vec![("content-type".into(), "application/json".into())],
+                body: Bytes::from_static(b"{not json"),
+            }),
+            json_resp(&serde_json::json!({"ret":0,"status":"confirmed","bot_token":"tok-9","ilink_bot_id":"bot-7","ilink_user_id":"user-7"})),
+        ]);
+        let mut login = block_on(QrLogin::start(&t, BASE)).unwrap();
+        login.poll_pause = Duration::from_millis(1);
+        let out = block_on(login.run(
+            &t,
+            None,
+            "https://novac2c.cdn.weixin.qq.com/c2c",
+            None,
+            Instant::now() + Duration::from_secs(10),
+        ));
+        match out.unwrap() {
+            QrOutcome::LoggedIn(creds) => assert_eq!(creds.user_id, "user-7"),
+            other => panic!("want LoggedIn, got {other:?}"),
+        }
+        assert_eq!(t.request_count(), 4, "transient failures retried, not fatal");
     }
 }

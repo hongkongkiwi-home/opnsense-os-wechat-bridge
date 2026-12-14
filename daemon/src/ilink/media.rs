@@ -171,25 +171,26 @@ pub fn image_key(item: &Item) -> Option<[u8; 16]> {
     parse_aes_key(b64)
 }
 
-/// 16 random bytes from /dev/urandom (rand_u32 mixing fallback).
-pub fn random_bytes(n: usize) -> Vec<u8> {
+/// `n` random bytes from `path` (production: /dev/urandom). Errors are
+/// returned — never a time/pid PRNG fallback, these bytes are AES keys and
+/// filekeys.
+pub fn random_bytes_from(path: &str, n: usize) -> Result<Vec<u8>, IlinkError> {
     let mut out = vec![0u8; n];
-    if std::fs::File::open("/dev/urandom")
+    std::fs::File::open(path)
         .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut out))
-        .is_ok()
-    {
-        return out;
-    }
-    for chunk in out.chunks_exact_mut(4) {
-        let v = crate::net::headers::rand_u32().to_be_bytes();
-        chunk.copy_from_slice(&v[..chunk.len().min(4)]);
-    }
-    out
+        .map_err(IlinkError::from)?;
+    Ok(out)
+}
+
+/// `n` random bytes from /dev/urandom. On failure this returns an error —
+/// no PRNG fallback for AES keys / filekeys.
+pub fn random_bytes(n: usize) -> Result<Vec<u8>, IlinkError> {
+    random_bytes_from("/dev/urandom", n)
 }
 
 /// 32-char lowercase hex filekey from 16 random bytes (muse "%032x").
-pub fn new_filekey() -> String {
-    hex_encode(&random_bytes(16))
+pub fn new_filekey() -> Result<String, IlinkError> {
+    Ok(hex_encode(&random_bytes(16)?))
 }
 
 pub fn hex_encode(bytes: &[u8]) -> String {
@@ -283,11 +284,11 @@ pub async fn upload_media(
         code: -1,
         errmsg: format!("media kind {:?} has no upload type", kind),
     })?;
-    let key_bytes = random_bytes(16);
+    let key_bytes = random_bytes(16)?;
     let mut key = [0u8; 16];
     key.copy_from_slice(&key_bytes);
     let aeskey_hex = hex_encode(&key);
-    let filekey = new_filekey();
+    let filekey = new_filekey()?;
     let rawfilemd5 = hex_md5(data);
     let ciphertext = encrypt_ecb_pkcs7(&key, data);
 
@@ -314,14 +315,28 @@ pub async fn upload_media(
     if let Some(ret) = upload.ret.filter(|r| *r != 0) {
         return Err(classify(ret, upload.errmsg.as_deref().unwrap_or("")));
     }
-    // 3. Prefer the server-provided full URL.
+    // 3. Prefer the server-provided full URL — same SSRF allow-list as
+    // downloads applies to uploads.
     let url = match upload
         .upload_full_url
         .as_deref()
         .map(str::trim)
         .filter(|u| !u.is_empty())
     {
-        Some(full) => full.to_string(),
+        Some(full) => {
+            if !host_allowed(full) {
+                let host = full
+                    .split_once("://")
+                    .map(|(_, r)| r)
+                    .unwrap_or(full)
+                    .split(['/', '?', '#'])
+                    .next()
+                    .unwrap_or(full)
+                    .to_string();
+                return Err(IlinkError::BlockedHost(host));
+            }
+            full.to_string()
+        }
         None => match upload.upload_param.as_deref() {
             Some(param) => cdn_upload_url(cdn_base, param, &filekey),
             None => {
@@ -496,13 +511,23 @@ pub async fn download_media(
         .method(http::Method::GET)
         .uri(&url)
         .body(bytes::Bytes::new())?;
-    let resp = super::send(t, req, timeout).await?;
+    // Enforce the 100 MB cap at the transport: an oversized Content-Length
+    // fails BEFORE the body is buffered.
+    let resp = super::send_capped(t, req, timeout, Some(MAX_MEDIA_BYTES)).await?;
     if !(200..300).contains(&resp.status) {
         return Err(IlinkError::Upstream {
             code: resp.status as i64,
             errmsg: format!("download HTTP {}", resp.status),
         });
     }
+    // Guard the declared size too (transports that do not enforce the cap),
+    // before buffering into the plaintext path.
+    if let Some(declared) = header_value(&resp.headers, "content-length")
+        .and_then(|v| v.parse::<usize>().ok())
+    {
+        check_media_size(declared)?;
+    }
+    // And the post-read check stays: chunked bodies have no Content-Length.
     check_media_size(resp.body.len())?;
     let body = resp.body.to_vec();
     Ok(match key {
@@ -655,6 +680,49 @@ mod tests {
             check_media_size(MAX_MEDIA_BYTES + 1),
             Err(IlinkError::TooLarge(_))
         ));
+    }
+
+    #[test]
+    fn random_bytes_never_falls_back_to_a_prng() {
+        let ok = random_bytes(16).expect("urandom available on test hosts");
+        assert_eq!(ok.len(), 16);
+        // An unreadable source is an error — never time/pid bytes for keys.
+        assert!(random_bytes_from("/nonexistent/urandom", 16).is_err());
+        assert!(random_bytes_from("/dev/null", 16).is_err(), "EOF read is an error");
+        // filekey helper surfaces the same failure mode.
+        assert!(new_filekey().is_ok());
+    }
+
+    #[test]
+    fn upload_full_url_host_is_allow_listed() {
+        // SSRF: getuploadurl must not be able to point the CDN POST anywhere.
+        let t = FakeTransport::new(vec![json_resp(&serde_json::json!(
+            {"ret":0,"upload_full_url":"https://evil.example.com/upload?a=1"}
+        ))]);
+        let out = block_on(upload_media(&t, &headers(), CDN, "peer", MediaKind::Image, b"x"));
+        assert!(matches!(out, Err(IlinkError::BlockedHost(_))));
+        // Only the getuploadurl call happened — no POST to the evil host.
+        assert_eq!(t.request_count(), 1);
+        assert!(t.last_request().url.contains("getuploadurl"));
+    }
+
+    #[test]
+    fn download_rejects_oversized_content_length() {
+        // Declared size over the cap → rejected before buffering/decrypting.
+        let t = FakeTransport::new(vec![cdn_resp(
+            200,
+            vec![("content-length".into(), format!("{}", MAX_MEDIA_BYTES + 1))],
+            b"tiny",
+        )]);
+        let out = block_on(download_media(&t, CDN, "param", None, DL_TIMEOUT_IMAGE));
+        assert!(matches!(out, Err(IlinkError::TooLarge(_))), "got {out:?}");
+        // Under the cap (with body matching) → fine.
+        let t2 = FakeTransport::new(vec![cdn_resp(
+            200,
+            vec![("content-length".into(), "4".into())],
+            b"tiny",
+        )]);
+        assert!(block_on(download_media(&t2, CDN, "param", None, DL_TIMEOUT_IMAGE)).is_ok());
     }
 
     #[test]

@@ -17,6 +17,9 @@ pub const TEXT_CHUNK_LIMIT: usize = 4000;
 pub const TEXT_CHUNK_WARN: usize = 1800;
 /// sendmessage holds longer than a normal API call (muse timeout=40 s).
 pub const SEND_TIMEOUT: Duration = Duration::from_secs(40);
+/// Pause between chunk sends of one batch (WECHAT_SEND_SPACING_MS, default
+/// 300 ms) so bursts do not trip the upstream rate limit.
+pub const SEND_SPACING: Duration = Duration::from_millis(300);
 
 /// Outcome of one logical send (one text, possibly several chunks).
 #[derive(Debug)]
@@ -59,7 +62,7 @@ pub fn chunk_text(text: &str, limit: usize) -> Vec<String> {
 
 /// Send a (possibly chunked) text message. Reuses one `client_id` per batch
 /// (`<id>-n` per chunk) so server-side dedupe covers retries of the same
-/// logical send.
+/// logical send. Chunks are spaced `spacing` apart (WECHAT_SEND_SPACING_MS).
 pub async fn send_text(
     t: &dyn Transport,
     headers: &IlinkHeaders,
@@ -67,9 +70,9 @@ pub async fn send_text(
     text: &str,
     ctx: Option<&str>,
     client_id: &str,
-    chunk_limit: usize,
+    spacing: Duration,
 ) -> SendOutcome {
-    let chunks = chunk_text(text, chunk_limit);
+    let chunks = chunk_text(text, TEXT_CHUNK_LIMIT);
     if text.chars().count() > TEXT_CHUNK_WARN {
         log::warn!(
             "outbound text to {} is {} chars (warn threshold {TEXT_CHUNK_WARN})",
@@ -79,6 +82,9 @@ pub async fn send_text(
     }
     let mut last_id: Option<u64> = None;
     for (i, chunk) in chunks.iter().enumerate() {
+        if i > 0 && !spacing.is_zero() {
+            tokio::time::sleep(spacing).await;
+        }
         let chunk_id = if chunks.len() == 1 {
             client_id.to_string()
         } else {
@@ -96,8 +102,9 @@ pub async fn send_text(
 }
 
 /// Send one chunk. Implements §sendmessage: success requires message_id;
-/// stale-session (-14, or -2 stale variants) retries once without
-/// context_token (same client_id); timeouts are Uncertain with no retry.
+/// stale-session (-14, -2 stale variants, or a "prepare failed" errmsg even
+/// with code == 0) retries once without context_token (same client_id);
+/// timeouts are Uncertain with no retry.
 pub async fn send_chunk(
     t: &dyn Transport,
     headers: &IlinkHeaders,
@@ -135,23 +142,31 @@ pub async fn send_chunk(
             Ok(b) => b,
             Err(e) => return SendOutcome::Failed(e.into()),
         };
-        if let Some(err) = classify_fields(
-            body.ret,
-            None,
-            body.code,
-            body.errmsg.as_deref().unwrap_or(""),
-        ) {
-            let stale = matches!(
+        // errmsg spellings vary: errmsg, or the `msg` fallback field.
+        let errmsg = body
+            .errmsg
+            .as_deref()
+            .or(body.msg.as_deref())
+            .unwrap_or("");
+        let err = classify_fields(body.ret, body.errcode, body.code, errmsg);
+        // "prepare failed" is the stale-context_token signature: muse
+        // retries tokenless even when the code is 0 — so this is checked
+        // BEFORE the success branch.
+        let prepare_failed = errmsg.to_lowercase().contains("prepare failed");
+        let stale = prepare_failed
+            || matches!(
                 err,
-                IlinkError::StaleSession | IlinkError::RateLimited { stale_variant: true }
+                Some(IlinkError::StaleSession)
+                    | Some(IlinkError::RateLimited { stale_variant: true })
             );
-            if stale && attempt == 0 && current_ctx.is_some() {
-                // Degraded proactive send: drop the context_token once and
-                // reuse the SAME client_id (server dedupe still applies).
-                log::warn!("stale-session response for {to}; retrying once without context_token");
-                current_ctx = None;
-                continue;
-            }
+        if stale && attempt == 0 && current_ctx.is_some() {
+            // Degraded proactive send: drop the context_token once and
+            // reuse the SAME client_id (server dedupe still applies).
+            log::warn!("stale-session response for {to}; retrying once without context_token");
+            current_ctx = None;
+            continue;
+        }
+        if let Some(err) = err {
             return SendOutcome::Failed(err);
         }
         return match body.message_id {
@@ -347,7 +362,7 @@ mod tests {
             json_resp(&serde_json::json!({"ret":0,"errmsg":"","message_id":22})),
         ]);
         let h = headers();
-        let out = block_on(send_text(&t, &h, "peer", &text, Some("ctx"), "batch-1", TEXT_CHUNK_LIMIT));
+        let out = block_on(send_text(&t, &h, "peer", &text, Some("ctx"), "batch-1", Duration::ZERO));
         match out {
             SendOutcome::Sent { message_id } => assert_eq!(message_id, 22),
             other => panic!("want Sent, got {other:?}"),
@@ -360,9 +375,72 @@ mod tests {
             json_resp(&serde_json::json!({"ret":0,"errmsg":"","message_id":11})),
             json_resp(&serde_json::json!({"ret":-1,"errmsg":"boom"})),
         ]);
-        let out2 = block_on(send_text(&t2, &h, "peer", &text, Some("ctx"), "batch-2", TEXT_CHUNK_LIMIT));
+        let out2 = block_on(send_text(&t2, &h, "peer", &text, Some("ctx"), "batch-2", Duration::ZERO));
         assert!(matches!(out2, SendOutcome::Failed(_)));
         assert_eq!(t2.request_count(), 2);
+    }
+
+    #[test]
+    fn msg_field_prepare_failed_retries_even_with_code_zero() {
+        // muse _proactive_needs_tokenless_retry: "prepare failed" is the
+        // stale-context_token signature even when ret/code == 0.
+        let t = FakeTransport::new(vec![
+            json_resp(&serde_json::json!({"ret":0,"msg":"prepare failed"})),
+            json_resp(&serde_json::json!({"ret":0,"errmsg":"","message_id":5})),
+        ]);
+        let h = headers();
+        let out = block_on(send_chunk(&t, &h, "peer", "hello", Some("ctx"), "cid-1"));
+        match out {
+            SendOutcome::Sent { message_id } => assert_eq!(message_id, 5),
+            other => panic!("want Sent after tokenless retry, got {other:?}"),
+        }
+        // First attempt carried the ctx; the retry dropped it (same client_id).
+        let r0 = t.request(0).body_json();
+        let r1 = t.request(1).body_json();
+        assert_eq!(r0["msg"]["context_token"], serde_json::json!("ctx"));
+        assert!(!r1["msg"].as_object().unwrap().contains_key("context_token"));
+        assert_eq!(r1["msg"]["client_id"], serde_json::json!("cid-1"));
+        assert_eq!(t.request_count(), 2);
+    }
+
+    #[test]
+    fn errcode_field_is_checked_for_stale_retry() {
+        // A deployment that reports the error in `errcode` instead of `ret`.
+        let t = FakeTransport::new(vec![
+            json_resp(&serde_json::json!({"errcode":-14,"msg":"session expired"})),
+            json_resp(&serde_json::json!({"errcode":-14,"msg":"session expired"})),
+        ]);
+        let h = headers();
+        let out = block_on(send_chunk(&t, &h, "peer", "hello", Some("ctx"), "cid-1"));
+        match out {
+            SendOutcome::Failed(IlinkError::StaleSession) => {}
+            other => panic!("want StaleSession via errcode/msg, got {other:?}"),
+        }
+        assert_eq!(t.request_count(), 2, "stale → one tokenless retry");
+    }
+
+    #[test]
+    fn chunks_are_spaced_apart() {
+        let text = "a".repeat(4001); // two chunks
+        let spacing = Duration::from_millis(80);
+        let t = FakeTransport::new(vec![
+            json_resp(&serde_json::json!({"ret":0,"message_id":1})),
+            json_resp(&serde_json::json!({"ret":0,"message_id":2})),
+        ]);
+        let h = headers();
+        let out = block_on(send_text(&t, &h, "peer", &text, None, "batch", spacing));
+        assert!(matches!(out, SendOutcome::Sent { .. }));
+        let gap = t.request(1).sent_at - t.request(0).sent_at;
+        assert!(
+            gap >= spacing - Duration::from_millis(20),
+            "second chunk must wait ~spacing ({spacing:#?}), gap was {gap:#?}"
+        );
+        // Single-chunk sends never sleep.
+        let t2 = FakeTransport::new(vec![json_resp(&serde_json::json!({"ret":0,"message_id":3}))]);
+        let started = std::time::Instant::now();
+        let out2 = block_on(send_text(&t2, &h, "peer", "short", None, "batch", spacing));
+        assert!(matches!(out2, SendOutcome::Sent { .. }));
+        assert!(started.elapsed() < spacing, "single chunk must not sleep");
     }
 
     #[test]
@@ -373,7 +451,7 @@ mod tests {
         ))]);
         let h = headers();
         let text = "x".repeat(2000);
-        let out = block_on(send_text(&t, &h, "peer", &text, None, "cid", TEXT_CHUNK_LIMIT));
+        let out = block_on(send_text(&t, &h, "peer", &text, None, "cid", Duration::ZERO));
         assert!(matches!(out, SendOutcome::Sent { .. }));
     }
 

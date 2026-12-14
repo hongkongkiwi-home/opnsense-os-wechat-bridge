@@ -29,11 +29,24 @@ pub struct CursorStore {
 
 impl CursorStore {
     /// Load from `cursor.json`; a missing file means "cursor from scratch".
+    /// A corrupt/truncated file is logged, archived as `cursor.json.bad` and
+    /// ignored (default cursor) instead of silently falling back.
     pub fn load(data_dir: &Path) -> std::io::Result<Self> {
-        let current = match read_optional(&cursor_path(data_dir))? {
-            Some(bytes) => serde_json::from_slice::<CursorState>(&bytes)
-                .map(|s| s.get_updates_buf)
-                .unwrap_or_default(),
+        let path = cursor_path(data_dir);
+        let current = match read_optional(&path)? {
+            Some(bytes) => match serde_json::from_slice::<CursorState>(&bytes) {
+                Ok(s) => s.get_updates_buf,
+                Err(e) => {
+                    let bad = data_dir.join("cursor.json.bad");
+                    log::warn!(
+                        "corrupt cursor.json ({e}); archiving to {} and starting fresh",
+                        bad.display()
+                    );
+                    // Best effort: keep the bad bytes for forensics.
+                    let _ = std::fs::rename(&path, &bad);
+                    String::new()
+                }
+            },
             None => String::new(),
         };
         Ok(Self {
@@ -43,13 +56,18 @@ impl CursorStore {
     }
 
     pub fn get(&self) -> String {
-        self.current.lock().unwrap().clone()
+        // Poison-recovering lock: a panicking holder must not wedge the
+        // poller; the mutex data is always valid.
+        self.current
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// Persist `new_buf` only when it differs from the current cursor
     /// (§getupdates cursor rule). Returns true when it was persisted.
     pub fn update_if_changed(&self, new_buf: &str) -> std::io::Result<bool> {
-        let mut current = self.current.lock().unwrap();
+        let mut current = self.current.lock().unwrap_or_else(|e| e.into_inner());
         if *current == new_buf {
             return Ok(false);
         }
@@ -76,6 +94,22 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn corrupt_cursor_file_is_archived_and_reset() {
+        let dir = tempdir("corrupt");
+        let path = cursor_path(&dir);
+        std::fs::write(&path, b"{ truncated json").unwrap();
+        let store = CursorStore::load(&dir).unwrap();
+        assert_eq!(store.get(), "", "corrupt cursor defaults to empty");
+        // The bad file is archived for forensics, the live path is clean.
+        let bad = dir.join("cursor.json.bad");
+        assert!(!path.exists(), "cursor.json replaced");
+        assert_eq!(std::fs::read(&bad).unwrap(), b"{ truncated json");
+        // A later persist works from scratch.
+        assert!(store.update_if_changed("buf-ok").unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

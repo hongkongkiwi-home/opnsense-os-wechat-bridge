@@ -51,7 +51,7 @@ impl TypingCache {
 
     /// Fresh (unexpired) ticket for a contact, if cached.
     pub fn get_fresh(&self, user_id: &str) -> Option<String> {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         match inner.get(user_id) {
             Some((ticket, at)) if at.elapsed() < self.ttl => Some(ticket.clone()),
             _ => None,
@@ -61,16 +61,19 @@ impl TypingCache {
     pub fn store(&self, user_id: &str, ticket: &str) {
         self.inner
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .insert(user_id.to_string(), (ticket.to_string(), Instant::now()));
     }
 
     pub fn invalidate(&self, user_id: &str) {
-        self.inner.lock().unwrap().remove(user_id);
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(user_id);
     }
 
     pub fn len(&self) -> usize {
-        self.inner.lock().unwrap().len()
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
 }
 

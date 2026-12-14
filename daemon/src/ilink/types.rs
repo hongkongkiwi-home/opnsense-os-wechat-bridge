@@ -490,6 +490,8 @@ pub struct MsgEnvelope {
 
 /// Response of `POST ilink/bot/sendmessage`. Success requires `message_id`:
 /// ret==0 without it is a silent server drop (treated as uncertain).
+/// `msg` (and `errcode`) are fallback spellings some deployments use instead
+/// of `errmsg`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub struct SendResp {
@@ -498,9 +500,13 @@ pub struct SendResp {
     #[serde(default)]
     pub ret: Option<i64>,
     #[serde(default)]
+    pub errcode: Option<i64>,
+    #[serde(default)]
     pub code: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub errmsg: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub msg: Option<String>,
     #[serde(flatten)]
     pub extra: serde_json::Map<String, serde_json::Value>,
 }

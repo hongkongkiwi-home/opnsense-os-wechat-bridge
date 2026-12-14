@@ -16,6 +16,8 @@ pub enum NetError {
     Timeout,
     BadUrl(String),
     Hyper(hyper::Error),
+    /// Declared (Content-Length) or actual body exceeded the per-request cap.
+    BodyTooLarge(usize),
 }
 
 impl std::fmt::Display for NetError {
@@ -26,6 +28,7 @@ impl std::fmt::Display for NetError {
             NetError::Timeout => write!(f, "request timed out"),
             NetError::BadUrl(u) => write!(f, "bad url: {u}"),
             NetError::Hyper(e) => write!(f, "http error: {e}"),
+            NetError::BodyTooLarge(n) => write!(f, "body too large ({n} bytes)"),
         }
     }
 }
@@ -53,6 +56,9 @@ pub struct HttpResponse {
 
 /// Pluggable transport so unit tests run against a fake server without TLS.
 pub trait Transport: Send + Sync {
+    /// `max_body` (when set) rejects the response BEFORE the body is
+    /// buffered: a Content-Length over the cap fails the request outright,
+    /// and the collected body is re-checked afterwards.
     fn request(
         &self,
         method: http::Method,
@@ -60,6 +66,7 @@ pub trait Transport: Send + Sync {
         headers: &[(String, String)],
         body: Option<bytes::Bytes>,
         timeout: std::time::Duration,
+        max_body: Option<usize>,
     ) -> BoxFuture<'_, Result<HttpResponse, NetError>>;
 }
 
@@ -133,6 +140,7 @@ async fn roundtrip(
     headers: &[(String, String)],
     body: Option<bytes::Bytes>,
     timeout: std::time::Duration,
+    max_body: Option<usize>,
 ) -> Result<HttpResponse, NetError> {
     let (use_tls, host, port, path_and_query) = parse_url(url)?;
 
@@ -141,6 +149,7 @@ async fn roundtrip(
         .map_err(NetError::Io)?;
     tcp.set_nodelay(true).ok();
 
+    let req = build_request(method, &host, &path_and_query, headers, body)?;
     if use_tls {
         let name = rustls::pki_types::ServerName::try_from(host.clone())
             .map_err(|e| NetError::BadUrl(format!("{host}: {e}")))?;
@@ -149,35 +158,21 @@ async fn roundtrip(
             .connect(name, tcp)
             .await
             .map_err(NetError::Io)?;
-        send_on(TokioIo::new(tls), method, &host, &path_and_query, headers, body, timeout).await
+        send_on(TokioIo::new(tls), req, timeout, max_body).await
     } else {
-        send_on(
-            TokioIo::new(tcp),
-            method,
-            &host,
-            &path_and_query,
-            headers,
-            body,
-            timeout,
-        )
-        .await
+        send_on(TokioIo::new(tcp), req, timeout, max_body).await
     }
 }
 
-async fn send_on<I>(
-    io: I,
+/// Build the wire request: origin-form URI (hyper 1 writes the request line
+/// from it; scheme/authority only feed the Host header) + §Headers.
+fn build_request(
     method: http::Method,
     host: &str,
     path_and_query: &str,
     headers: &[(String, String)],
     body: Option<bytes::Bytes>,
-    timeout: std::time::Duration,
-) -> Result<HttpResponse, NetError>
-where
-    I: hyper::rt::Read + hyper::rt::Write + Unpin + Send + 'static,
-{
-    // hyper 1 writes origin-form request lines; the scheme/authority only feed
-    // the Host header, so "http" is correct for both the TLS and plain paths.
+) -> Result<http::Request<Full<bytes::Bytes>>, NetError> {
     let uri = http::Uri::builder()
         .scheme("http")
         .authority(host)
@@ -194,10 +189,20 @@ where
     for (k, v) in headers {
         builder = builder.header(k.as_str(), v.as_str());
     }
-    let req = builder
+    builder
         .body(Full::new(body.unwrap_or_default()))
-        .map_err(|e| NetError::BadUrl(e.to_string()))?;
+        .map_err(|e| NetError::BadUrl(e.to_string()))
+}
 
+async fn send_on<I>(
+    io: I,
+    req: http::Request<Full<bytes::Bytes>>,
+    timeout: std::time::Duration,
+    max_body: Option<usize>,
+) -> Result<HttpResponse, NetError>
+where
+    I: hyper::rt::Read + hyper::rt::Write + Unpin + Send + 'static,
+{
     let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
         .await
         .map_err(NetError::Hyper)?;
@@ -222,12 +227,27 @@ where
             )
         })
         .collect();
-    let body = resp
-        .into_body()
-        .collect()
-        .await
-        .map_err(NetError::Hyper)?
-        .to_bytes();
+    // Reject oversized payloads BEFORE buffering: a declared Content-Length
+    // over the cap fails the request without reading the body.
+    let declared_len = resp
+        .headers()
+        .get(http::header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<usize>().ok());
+    if let Some(declared) = declared_len.filter(|n| max_body.is_some_and(|cap| *n > cap)) {
+        return Err(NetError::BodyTooLarge(declared));
+    }
+    // The body read gets the same deadline as the request: connect +
+    // handshake + body collection together bound one round trip.
+    let collected =
+        match tokio::time::timeout(timeout, resp.into_body().collect()).await {
+            Ok(r) => r.map_err(NetError::Hyper)?,
+            Err(_elapsed) => return Err(NetError::Timeout),
+        };
+    let body = collected.to_bytes();
+    if max_body.is_some_and(|cap| body.len() > cap) {
+        return Err(NetError::BodyTooLarge(body.len()));
+    }
     Ok(HttpResponse {
         status,
         headers: resp_headers,
@@ -243,12 +263,13 @@ impl Transport for HyperTls {
         headers: &[(String, String)],
         body: Option<bytes::Bytes>,
         timeout: std::time::Duration,
+        max_body: Option<usize>,
     ) -> BoxFuture<'_, Result<HttpResponse, NetError>> {
         let cfg = std::sync::Arc::clone(&self.cfg);
         let url = url.to_string();
         let headers: Vec<(String, String)> = headers.to_vec();
         Box::pin(async move {
-            roundtrip(&cfg, method, &url, &headers, body, timeout).await
+            roundtrip(&cfg, method, &url, &headers, body, timeout, max_body).await
         })
     }
 }
@@ -319,6 +340,7 @@ mod tests {
                 &[("x-test".to_string(), "hello".to_string())],
                 Some(bytes::Bytes::from_static(b"ping")),
                 std::time::Duration::from_secs(5),
+                None,
             )
             .await
             .expect("roundtrip");
@@ -340,6 +362,7 @@ mod tests {
                 &[],
                 None,
                 std::time::Duration::from_millis(200),
+            None,
             )
             .await
             .expect_err("must time out");
@@ -356,10 +379,117 @@ mod tests {
                 &[],
                 None,
                 std::time::Duration::from_secs(1),
+                None,
             )
             .await
             .expect_err("bad scheme");
         assert!(matches!(err, NetError::BadUrl(_)), "got: {err:?}");
+    }
+
+    /// Server that sends response headers but never finishes the body.
+    async fn spawn_stalled_body_server() -> std::net::SocketAddr {
+        /// A body whose frames never arrive (headers only, then stall).
+        struct Stalled;
+        impl hyper::body::Body for Stalled {
+            type Data = bytes::Bytes;
+            type Error = hyper::Error;
+            fn poll_frame(
+                self: std::pin::Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<
+                Option<Result<hyper::body::Frame<Self::Data>, Self::Error>>,
+            > {
+                std::task::Poll::Pending
+            }
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let (stream, _) = match listener.accept().await {
+                    Ok(x) => x,
+                    Err(_) => return,
+                };
+                tokio::spawn(async move {
+                    let svc = service_fn(
+                       |_req| async move { Ok::<_, hyper::Error>(http::Response::new(Stalled)) },
+                    );
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await;
+                });
+            }
+        });
+        addr
+    }
+
+    #[tokio::test]
+    async fn body_read_gets_the_request_deadline() {
+        // A stalled body must hit the client deadline, not hang forever.
+        let addr = spawn_stalled_body_server().await;
+        let t = transport();
+        let started = std::time::Instant::now();
+        // Test-level guard so a regression fails the test instead of hanging it.
+        let outcome = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            t.request(
+                http::Method::GET,
+                &format!("http://{addr}/stall"),
+                &[],
+                None,
+                std::time::Duration::from_millis(300),
+                None,
+            ),
+        )
+        .await
+        .expect("body read hung far past its deadline");
+        let err = outcome.expect_err("stalled body must time out");
+        assert!(matches!(err, NetError::Timeout), "got: {err:?}");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(3),
+            "body deadline must be the request deadline"
+        );
+    }
+
+    #[tokio::test]
+    async fn content_length_over_cap_is_rejected_before_body() {
+        // Echo server: a sized Full body ⇒ Content-Length is set on the
+        // response, so the pre-read cap check fires without buffering.
+        let addr = spawn_echo_server(false).await;
+        let t = transport();
+        let started = std::time::Instant::now();
+        let err = t
+            .request(
+                http::Method::POST,
+                &format!("http://{addr}/big"),
+                &[],
+                Some(bytes::Bytes::from(vec![b'a'; 4096])),
+                std::time::Duration::from_secs(5),
+                Some(1024),
+            )
+            .await
+            .expect_err("4096-byte echo over a 1024 cap must be rejected");
+        assert!(
+            matches!(err, NetError::BodyTooLarge(n) if n > 1024),
+            "got: {err:?}"
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(500),
+            "cap must reject without waiting on the body stream"
+        );
+        // Same request with a sufficient cap succeeds.
+        let ok = t
+            .request(
+                http::Method::POST,
+                &format!("http://{addr}/big"),
+                &[],
+                Some(bytes::Bytes::from(vec![b'a'; 4096])),
+                std::time::Duration::from_secs(5),
+                Some(8192),
+            )
+            .await
+            .expect("cap high enough");
+        assert_eq!(ok.status, 200);
     }
 
     /// Live iLink probe (needs internet). Run: `cargo test -- --ignored`
@@ -391,6 +521,7 @@ mod tests {
                 &hdrs,
                 Some(body),
                 std::time::Duration::from_secs(30),
+            None,
             )
             .await
             .expect("live request");
