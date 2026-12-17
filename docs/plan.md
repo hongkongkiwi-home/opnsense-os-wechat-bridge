@@ -123,7 +123,7 @@ git clone --depth 1 https://github.com/samirlindskog538-web/muse-wechat-ilink-sk
 ## Primary integration — opnsense-os-smartone-aon (SMS → WeChat)
 
 The first consumer is the sibling daemon `smartone-aon-daemon`
-(`/Users/andy/Development/hongkongkiwi/opnsense-os-smartonebridge`). It already has the right seam:
+(`/Users/andy/Development/hongkongkiwi-opnsense/opnsense-os-smartonebridge`). It already has the right seam:
 `daemon/src/bridge.rs` defines `Bridge::Sibling` — chat-bridge plugins auto-detected in
 `/conf/config.xml` (`config.rs::detect_siblings`) — next to the manual WAHA backend. This bridge is
 designed to be discovered the same way:
@@ -558,7 +558,7 @@ reference paths relative to `reference/`. Commands run from the repo root unless
 - Create: `.gitignore` (copy `../opnsense-os-stealth-tunnels/.gitignore`, add `/reference/`),
   `LICENSE` (BSD-2-Clause), `Makefile` (copy whatsapp-bridge's, `PLUGIN_NAME=wechat-bridge`,
   `PLUGIN_VERSION=0.1.0`, `PLUGIN_COMMENT=Always-on WeChat (iLink) bridge with a REST and SSE API`,
-  `PLUGIN_WWW=https://github.com/hongkongkiwi-home/opnsense-os-wechat-bridge`), `pkg-descr` (adapt
+  `PLUGIN_WWW=https://github.com/hongkongkiwi-opnsense/opnsense-os-wechat-bridge`), `pkg-descr` (adapt
   whatsapp-bridge's wording to WeChat/iLink), README stub, `AGENTS.md` stub, clone the 5 reference
   repos (commands at top of this plan) into `reference/`.
 - Verify: `git status` shows only intended files; `sh -n scripts/*.sh 2>/dev/null || true` no-op.

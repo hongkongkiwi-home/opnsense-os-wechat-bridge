@@ -1,7 +1,7 @@
 # Integrating opnsense-os-smartone-aon (SMS → WeChat fan-out)
 
 How the sibling daemon `smartone-aon-daemon`
-(`/Users/andy/Development/hongkongkiwi/opnsense-os-smartonebridge`) talks to
+(`/Users/andy/Development/hongkongkiwi-opnsense/opnsense-os-smartonebridge`) talks to
 this bridge. It already has the right seam: `daemon/src/bridge.rs` there
 defines `Bridge::Sibling` — chat-bridge plugins auto-detected in
 `/conf/config.xml` (`config.rs::detect_siblings`) — next to the manual WAHA

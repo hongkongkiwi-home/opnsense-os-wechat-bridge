@@ -1,6 +1,6 @@
 # os-wechat-bridge
 
-[![CI](https://github.com/hongkongkiwi-home/opnsense-os-wechat-bridge/actions/workflows/release.yml/badge.svg)](https://github.com/hongkongkiwi-home/opnsense-os-wechat-bridge/actions/workflows/release.yml)
+[![CI](https://github.com/hongkongkiwi-opnsense/opnsense-os-wechat-bridge/actions/workflows/release.yml/badge.svg)](https://github.com/hongkongkiwi-opnsense/opnsense-os-wechat-bridge/actions/workflows/release.yml)
 [![License: BSD-2-Clause](https://img.shields.io/badge/License-BSD%202--Clause-blue.svg)](LICENSE)
 
 OPNsense plugin (`os-wechat-bridge`, v0.1.0) + pure-Rust daemon (`wechatbridge-daemon`) that owns a WeChat **iLink Bot API** session on the router (QR login) and exposes it via:
@@ -13,18 +13,18 @@ OPNsense plugin (`os-wechat-bridge`, v0.1.0) + pure-Rust daemon (`wechatbridge-d
 
 Pure Rust — zero C dependencies (`rustls` + RustCrypto provider, enforced by [`daemon/tests/forbidden_deps.rs`](daemon/tests/forbidden_deps.rs)), mandatory for the FreeBSD cross-compile. See [docs/plan.md](docs/plan.md) for the full implementation plan.
 
-Part of the [`hongkongkiwi-home`](https://github.com/hongkongkiwi-home) OPNsense plugin collection.
+Part of the [`hongkongkiwi-opnsense`](https://github.com/hongkongkiwi-opnsense) OPNsense plugin collection.
 
 ## Installation
 
 ### Via `opnsense-packages` (once published)
 
-`os-wechat-bridge` is registered in the unified [`hongkongkiwi-home/opnsense-packages`](https://github.com/hongkongkiwi-home/opnsense-packages) FreeBSD package repository, but **no `v*` release tag has been published yet** so it is not live in the pkg catalog yet.
+`os-wechat-bridge` is registered in the unified [`hongkongkiwi-opnsense/opnsense-packages`](https://github.com/hongkongkiwi-opnsense/opnsense-packages) FreeBSD package repository, but **no `v*` release tag has been published yet** so it is not live in the pkg catalog yet.
 
 Once the first `v*` `.pkg` release is tagged and published, bootstrap the repository on OPNsense (as `root`) and install the plugin with `pkg`:
 
 ```sh
-fetch -o /tmp/bootstrap.sh https://github.com/hongkongkiwi-home/opnsense-packages/releases/latest/download/bootstrap.sh && sh /tmp/bootstrap.sh
+fetch -o /tmp/bootstrap.sh https://github.com/hongkongkiwi-opnsense/opnsense-packages/releases/latest/download/bootstrap.sh && sh /tmp/bootstrap.sh
 pkg install os-wechat-bridge
 ```
 

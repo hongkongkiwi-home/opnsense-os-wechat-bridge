@@ -10,7 +10,12 @@ jobs:
   test-plugin:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout repository (SHA-256)
+        run: |
+          git init --object-format=sha256 .
+          git remote add origin "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git"
+          git fetch --depth=1 origin "${{ github.sha }}"
+          git checkout --detach FETCH_HEAD
       - name: PHP lint
         run: find src -name '*.php' -print0 | xargs -0 -n1 php -l
       - name: Shell syntax
@@ -47,7 +52,12 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout repository (SHA-256)
+        run: |
+          git init --object-format=sha256 .
+          git remote add origin "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git"
+          git fetch --depth=1 origin "${{ github.sha }}"
+          git checkout --detach FETCH_HEAD
       - name: Build FreeBSD amd64 binary & .pkg
         # pin ABI: packages must be FreeBSD:14:amd64 for OPNsense 25.x
         uses: vmactions/freebsd-vm@v1
@@ -98,5 +108,5 @@ jobs:
           curl -fsSL -X POST \
             -H "Authorization: Bearer $PACKAGES_TOKEN" \
             -H "Accept: application/vnd.github+json" \
-            https://api.github.com/repos/hongkongkiwi-home/opnsense-packages/dispatches \
+            https://api.github.com/repos/hongkongkiwi-opnsense/opnsense-packages/dispatches \
             -d '{"event_type":"pkg-published"}'
