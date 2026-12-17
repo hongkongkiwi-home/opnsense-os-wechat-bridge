@@ -1,10 +1,10 @@
-//! smartone-aon integration contract (§Task 4.4 / §Primary integration).
+//! SMS bridge integration contract (§Task 4.4 / §Primary integration).
 //!
 //! Byte-freezes the only calls `WechatClient` (sibling daemon
-//! `opnsense-os-smartone-aon`, `daemon/src/bridge.rs::Bridge::Sibling`)
+//! `downstream SMS bridge`, `daemon/src/bridge.rs::Bridge::Sibling`)
 //! makes against this API — `GET /api/v1/status`, `POST /api/v1/send`,
 //! `POST /api/v1/pull`, `GET /api/v1/messages?after_seq=` — with the
-//! bearer token read from `<data_dir>/api-token`, the file smartone reads
+//! bearer token read from `<data_dir>/api-token`, the file SMS bridge reads
 //! as root (no env, no shared-secret setup). Response key SETS are asserted
 //! exactly, so an added or removed field fails here instead of in the field.
 
@@ -24,12 +24,12 @@ use wechatbridge_daemon::ilink::testutil::FakeTransport;
 use wechatbridge_daemon::net::client::Transport;
 use wechatbridge_daemon::webhook::WebhookDispatcher;
 
-/// The token smartone would find in `/var/db/wechat-bridge/api-token`.
-const CONTRACT_TOKEN: &str = "smartone-contract-token-0123456789abcdef";
+/// The token SMS bridge would find in `/var/db/wechat-bridge/api-token`.
+const CONTRACT_TOKEN: &str = "sms-contract-token-0123456789abcdef";
 
 fn temp_data_dir(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
-        "wxbr-smartone-{name}-{}-{}",
+        "wxbr-sms-{name}-{}-{}",
         std::process::id(),
         rand_suffix()
     ));
@@ -54,7 +54,7 @@ fn write_token_file(data_dir: &Path) {
 }
 
 /// Contract config: NO `WECHAT_TOKEN` — the credential comes from the
-/// token file, exactly as smartone-aon-daemon relies on.
+/// token file, exactly as SMS bridge-daemon relies on.
 fn contract_config(data_dir: &Path) -> Config {
     let map: HashMap<String, String> = [
         ("WECHAT_DATA_DIR".to_string(), data_dir.to_string_lossy().into_owned()),
@@ -73,7 +73,7 @@ async fn contract_app(name: &str) -> (SharedState, PathBuf, Arc<FakeTransport>, 
     write_token_file(&dir);
     let cfg = contract_config(&dir);
 
-    // smartone's credential path: the bearer IS `<data_dir>/api-token`.
+    // SMS bridge's credential path: the bearer IS `<data_dir>/api-token`.
     let token = cfg.resolve_token().expect("token from <data_dir>/api-token");
     assert_eq!(token, CONTRACT_TOKEN, "token must come from the file");
 
@@ -114,7 +114,7 @@ fn sendmessage_ok(id: u64) -> Value {
 }
 
 #[test]
-fn api_token_file_is_the_smartone_credential() {
+fn api_token_file_is_the_sms_bridge_credential() {
     let dir = temp_data_dir("token");
     write_token_file(&dir);
     let cfg = contract_config(&dir);
@@ -212,7 +212,7 @@ async fn buffered_send_is_http_200_with_quota_10() {
     let r = client
         .post_json("/api/v1/send", Some(CONTRACT_TOKEN), json!({"to": "Alice", "text": "burst 11"}))
         .await;
-    // smartone must treat this as logged-and-done, not retry.
+    // SMS bridge must treat this as logged-and-done, not retry.
     assert_eq!(r.status, 200);
     let b = r.json();
     assert_keys(&b, &["ok", "buffered", "entry_id", "blocked_reason", "delivery_stage"]);
@@ -226,7 +226,7 @@ async fn buffered_send_is_http_200_with_quota_10() {
 
 #[tokio::test]
 async fn contacts_shape_is_frozen() {
-    // Doc claim (docs/integration-smartone.md: GET /api/v1/contacts is the
+    // Doc claim (docs/integration-SMS bridge.md: GET /api/v1/contacts is the
     // GUI target picker) — freeze the exact top-level and per-contact key
     // sets so added/removed fields fail here first.
     let (_state, dir, _fake, client) = contract_app("contacts").await;
@@ -263,7 +263,7 @@ async fn contacts_shape_is_frozen() {
 #[tokio::test]
 async fn send_allow_buffer_false_blocked_is_http_400() {
     // Doc claim: "Blocked with `allow_buffer=false`: HTTP 400." Freeze the
-    // 400 envelope smartone must expect when the burst cap hits with
+    // 400 envelope SMS bridge must expect when the burst cap hits with
     // buffering refused.
     let (state, dir, _fake, client) = contract_app("no-buffer").await;
     state
@@ -305,7 +305,7 @@ async fn pull_flushes_buffered_and_messages_replay_shape() {
 
     fake.push_json(200, &sendmessage_ok(77));
     // First pull with the contact still at the ten-limit: nothing flushes —
-    // the SMS-burst caveat shape smartone must expect (log, don't retry).
+    // the SMS-burst caveat shape SMS bridge must expect (log, don't retry).
     let r = client
         .post_json("/api/v1/pull", Some(CONTRACT_TOKEN), json!({"to": "Alice"}))
         .await;

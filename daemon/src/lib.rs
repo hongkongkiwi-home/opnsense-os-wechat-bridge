@@ -1,6 +1,6 @@
 //! Library target for `wechatbridge-daemon`: the daemon binary is a thin
 //! `fn main` over these modules, and integration tests (`tests/`) drive the
-//! real API through [`api::testutil`] (smartone-aon contract, §Task 4.4).
+//! real API through [`api::testutil`] (SMS bridge contract, §Task 4.4).
 
 pub mod api;
 pub mod cli;

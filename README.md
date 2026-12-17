@@ -1,7 +1,29 @@
+<div align="center">
+
 # os-wechat-bridge
 
-[![CI](https://github.com/hongkongkiwi-opnsense/opnsense-os-wechat-bridge/actions/workflows/release.yml/badge.svg)](https://github.com/hongkongkiwi-opnsense/opnsense-os-wechat-bridge/actions/workflows/release.yml)
-[![License: BSD-2-Clause](https://img.shields.io/badge/License-BSD%202--Clause-blue.svg)](LICENSE)
+**Always-on pure-Rust WeChat (iLink Bot API) bridge for OPNsense, with QR login, REST + SSE API, signed webhooks, and an optional MCP endpoint.**
+
+<p>
+  <a href="https://github.com/hongkongkiwi-opnsense/opnsense-os-wechat-bridge/actions/workflows/release.yml"><img src="https://github.com/hongkongkiwi-opnsense/opnsense-os-wechat-bridge/actions/workflows/release.yml/badge.svg" alt="CI Status" /></a>
+  <a href="https://github.com/hongkongkiwi-opnsense/opnsense-os-wechat-bridge/releases/latest"><img src="https://img.shields.io/github/v/release/hongkongkiwi-opnsense/opnsense-os-wechat-bridge?label=release" alt="Latest Release" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-BSD--2--Clause-blue.svg" alt="License: BSD-2-Clause" /></a>
+  <img src="https://img.shields.io/badge/OPNsense-24%20%2F%2025%20%2F%2026-D94F00.svg" alt="OPNsense 24 / 25 / 26" />
+  <img src="https://img.shields.io/badge/FreeBSD-14%20amd64-AB2B28.svg" alt="FreeBSD 14 amd64" />
+</p>
+
+<p>
+  <a href="#installation">Installation</a> ·
+  <a href="#connect-in-opnsense">Connect</a> ·
+  <a href="#building-from-source">Building</a> ·
+  <a href="#endpoint-map">API</a> ·
+  <a href="#documentation">Documentation</a> ·
+  <a href="#related-opnsense-plugins">Related</a>
+</p>
+
+</div>
+
+---
 
 OPNsense plugin (`os-wechat-bridge`, v0.1.0) + pure-Rust daemon (`wechatbridge-daemon`) that owns a WeChat **iLink Bot API** session on the router (QR login) and exposes it via:
 
@@ -126,8 +148,15 @@ The `/api/*` routes mirror the yuuouu WeChat-Bridge surface so existing integrat
 
 - [docs/consumers.md](docs/consumers.md) — API recipes, signed webhook verification, buffering semantics, and built-in commands
 - [docs/facade.md](docs/facade.md) — iLink facade client guides (Hermes, OpenClaw, and generic SDKs)
-- [docs/integration-smartone.md](docs/integration-smartone.md) — Sibling discovery and SMS fan-out contract for `opnsense-os-smartone-aon`
 - [docs/plan.md](docs/plan.md) — Architecture, protocol notes, and phased implementation plan
+
+## Related OPNsense Plugins
+
+Part of the [`hongkongkiwi-opnsense`](https://github.com/hongkongkiwi-opnsense) OPNsense plugin collection:
+
+- **[`opnsense-packages`](https://github.com/hongkongkiwi-opnsense/opnsense-packages)** — Unified signed FreeBSD/OPNsense `pkg` repository.
+- **[`os-whatsapp-bridge`](https://github.com/hongkongkiwi-opnsense/opnsense-os-whatsapp-bridge)** — Always-on WhatsApp bridge with REST + SSE API and signed webhooks.
+- **[`os-rustpbx`](https://github.com/hongkongkiwi-opnsense/opnsense-os-rustpbx)** — Managed RustPBX SIP PBX and WebRTC registrar plugin for OPNsense.
 
 ## License
 

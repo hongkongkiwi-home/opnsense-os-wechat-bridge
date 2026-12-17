@@ -4,7 +4,7 @@
 session (QR login) on the OPNsense router — always on — and exposes it to other applications through:
 
 1. **Canonical REST + SSE + signed webhook API** (`/api/v1/*`) — the interface consumed first by the
-   sibling **opnsense-os-smartone-aon** daemon: SMS received on SmarTone add-on numbers is forwarded
+   sibling downstream SMS bridge daemon: SMS received on add-on numbers is forwarded
    as WeChat messages (see §Primary integration). This is the reason the bridge exists.
 2. **WeChat-Bridge compatible routes** (`/api/send`, `/api/push`, `/api/send_image`, `/api/status`, …)
    so existing yuuouu/WeChat-Bridge integrations (iStoreOS, Qinglong, luci-app-wechatpush, Grafana
@@ -41,13 +41,13 @@ offline (cursor-based replay); push gateway for every LAN device; no per-app QR 
                         │   (10-limit, buffering, /pull, idempotency)         │
                         │                                                      │
                         │  axum HTTP API                                       │
-                        │   /api/v1/*   canonical REST+SSE  ◄── smartone-aon   │
+                        │   /api/v1/*   canonical REST+SSE  ◄── SMS bridge   │
                         │   /api/*      WeChat-Bridge compatible               │
                         │   /ilink/*    iLink facade (optional, Phase 6)       │
                         │   /ui/*       QR login + status page                 │
                         └──────────────────────────────────────────────────────┘
                              ▲                ▲                    ▲
-                  smartone-aon-daemon   n8n / scripts     OPNsense GUI (MVC)
+                  SMS bridge daemon   n8n / scripts     OPNsense GUI (MVC)
                   (SMS→WeChat, primary  (REST/webhook)    (configd → ctl.sh → REST)
                    API consumer)
 ```
@@ -120,37 +120,36 @@ git clone --depth 1 https://github.com/samirlindskog538-web/muse-wechat-ilink-sk
 - **yuuouu routes are byte-compatible** where behavior is identical, improved where yuuouu is weak
   (webhook signatures, retries, `bot_id` in payloads — documented as additive fields).
 
-## Primary integration — opnsense-os-smartone-aon (SMS → WeChat)
+## Primary integration — downstream SMS bridge (SMS → WeChat)
 
-The first consumer is the sibling daemon `smartone-aon-daemon`
-(`/Users/andy/Development/hongkongkiwi-opnsense/opnsense-os-smartonebridge`). It already has the right seam:
+The first consumer is a sibling downstream SMS bridge daemon. It already has the right seam:
 `daemon/src/bridge.rs` defines `Bridge::Sibling` — chat-bridge plugins auto-detected in
 `/conf/config.xml` (`config.rs::detect_siblings`) — next to the manual WAHA backend. This bridge is
 designed to be discovered the same way:
 
 **Discovery.** Our MVC model must expose the exact sibling-detectable shape
 `//OPNsense/WechatBridge/general/{enabled, listen_address, listen_port, data_dir}` — the same
-fields smartone's walker reads from os-whatsapp-bridge. No extra endpoint needed.
+fields the downstream bridge's walker reads from os-whatsapp-bridge. No extra endpoint needed.
 
-**Credentials.** `smartone-aon-daemon` runs as root on the same router; it reads the API token
+**Credentials.** The downstream bridge runs as root on the same router; it reads the API token
 straight from `<data_dir>/api-token` (`/var/db/wechat-bridge/api-token`, 0600). No shared secret
 distribution.
 
-**Contract (the only calls smartone needs):**
+**Contract (the only calls SMS bridge needs):**
 
 | Call | Purpose |
 |---|---|
 | `GET /api/v1/status` | `check()`: `logged_in == true` → healthy. |
-| `POST /api/v1/send {"to": "<contact name or user_id>", "text": "<formatted SMS>"}` | Forward one SMS. Success: `{"ok":true,"message_id","delivery_stage":"direct"\|"accepted_unconfirmed"}`. Buffered (contact hit the 10-limit): HTTP 200 `{"ok":true,"buffered":true,...}` — smartone should log it, not retry. Blocked with `allow_buffer=false`: HTTP 400. |
+| `POST /api/v1/send {"to": "<contact name or user_id>", "text": "<formatted SMS>"}` | Forward one SMS. Success: `{"ok":true,"message_id","delivery_stage":"direct"\|"accepted_unconfirmed"}`. Buffered (contact hit the 10-limit): HTTP 200 `{"ok":true,"buffered":true,...}` — SMS bridge should log it, not retry. Blocked with `allow_buffer=false`: HTTP 400. |
 | `GET /api/v1/contacts` | Target picker for the GUI (names + `can_proactive`). |
 | `POST /api/v1/pull {"to": …}` | Optional GUI button: flush buffered messages. |
 
-**SMS-burst caveat (must be documented in the smartone GUI):** the 10-consecutive-message iLink
+**SMS-burst caveat (must be documented in the SMS bridge GUI):** the 10-consecutive-message iLink
 limit is per WeChat contact. A burst of >10 SMS to one contact with no reply gets buffered by this
 bridge and flushes when the user replies (auto-flush) or via `/api/v1/pull`. Text is reused from
-smartone's existing `message_template`.
+the downstream bridge's existing `message_template`.
 
-**Reference client** (smartone style, mirrors `SiblingClient` — for that repo, not this one):
+**Reference client** (SMS bridge style, mirrors `SiblingClient` — for that repo, not this one):
 
 ```rust
 pub struct WechatClient { agent: ureq::Agent, base_url: String, token: String }
@@ -166,7 +165,7 @@ impl WechatClient {
 }
 ```
 
-Smartone-side work (separate repo, after Phase 3 milestone): extend `detect_siblings` for the
+Downstream bridge work (separate repo, after Phase 3 milestone): extend `detect_siblings` for the
 wechat plugin, add `WechatClient`, config fields (`wechat_enabled`, `wechat_target`, fan-out mode:
 whatsapp-only / wechat-only / both), and a `test-bridge` path that calls `check()` + a test send.
 
@@ -510,10 +509,10 @@ same pattern as whatsapp-bridge's `whatsappbridge` template:
 **configd actions** (`actions_wechatbridge.conf`): `reconfigure`, `start`, `stop`, `restart`,
 `status`, `token`, `qr` (start login, prints JSON), `qrstatus` (`%s` = login_id), `qrverify`
 (`%s %s`), `logout`, `pull` (`%s` = to), `sendtext` (`%s %s`), `webhooktest`. **All actions run in
-Rust**: configd invokes `wechatbridge-daemon` CLI subcommands (smartone-aon-daemon house pattern —
+Rust**: configd invokes `wechatbridge-daemon` CLI subcommands (SMS bridge daemon house pattern —
 NOT the python3-in-shell approach from the older whatsapp-bridge sibling). `wechatbridge-daemon ctl
 <subcommand>` reads `//OPNsense/WechatBridge/general` from `/conf/config.xml` via quick-xml (already
-the house pattern in smartone's `config.rs`), reads `<data_dir>/api-token`, calls the local HTTP API
+the house pattern in the sibling bridge's `config.rs`), reads `<data_dir>/api-token`, calls the local HTTP API
 on `127.0.0.1:<port>` with `Authorization: Bearer`, and prints one JSON line (configd
 `script_output` feeds it straight to the GUI). Shell remains only where the platform requires it:
 `rc.d/wechatbridge` (rc.subr) and `reconfigure` template reload glue.
@@ -995,14 +994,14 @@ tool names ever reach it.
   the webhook payload. Tests: command parsing table.
 - Commit `feat(engine): builtin commands (opt-in)`.
 
-**Task 4.4 — smartone-aon contract verification** (~30 min)
-- `docs/integration-smartone.md`: the §Primary integration contract (discovery shape, token path,
-  call table, SMS-burst caveat) + the `WechatClient` snippet, written for the smartone repo.
-- `daemon/tests/smartone_contract.rs`: integration test that spins the API, reads the token file,
+**Task 4.4 — SMS bridge contract verification** (~30 min)
+- `docs/consumers.md`: the §Primary integration contract (discovery shape, token path,
+  call table, SMS-burst caveat) + the `WechatClient` snippet, written for the SMS bridge repo.
+- `daemon/tests/sms_bridge_contract.rs`: integration test that spins the API, reads the token file,
   and asserts `GET /api/v1/status` + `POST /api/v1/send` request/response shapes **byte-match** what
   `WechatClient` will send (guards against accidental contract drift).
-- Verify: `cargo test -p wechatbridge-daemon --test smartone_contract` green.
-- Commit `test(api): smartone-aon integration contract`.
+- Verify: `cargo test -p wechatbridge-daemon --test sms_bridge_contract` green.
+- Commit `test(api): SMS bridge integration contract`.
 
 **Task 4.5 — AI-assistant consumer docs** (~30 min)
 - `docs/consumers.md`: the three §Consumer recipes (Muse hook, pull consumer, yuuouu async-reply)
@@ -1176,9 +1175,9 @@ cross-account broadcast, account-scoped MCP tool params (MCP tools default the a
 3. On the router: QR login from the GUI, send/receive round-trip with a real WeChat account,
    webhook received on a LAN host with valid HMAC, SSE replay after disconnect.
 4. A yuuouu-style consumer works with only base-URL+token changes (`/api/send`, `/api/status`).
-5. **smartone-aon end-to-end**: an SMS received on a SmarTone add-on number appears as a WeChat
+5. **SMS bridge end-to-end**: an SMS received on an add-on number appears as a WeChat
    message via the bridge, and bursts >10 to one contact buffer + flush correctly (auto-flush on
-   reply, or `/api/v1/pull`). The smartone-side `WechatClient` work happens in that repo.
+   reply, or `/api/v1/pull`). The Downstream bridge-side `WechatClient` work happens in that repo.
 6. (Optional, Phase 6) An iLink client (Hermes or SDK) polls `getupdates` and sends through the
    facade, including offline replay.
 7. `/api/webhook/grafana` alert lands in WeChat as formatted text.
@@ -1206,8 +1205,8 @@ cross-account broadcast, account-scoped MCP tool params (MCP tools default the a
    specific clients you plan to run (Hermes retries on next inbound; openclaw errors visibly).
 4. ~~Widget priority~~ RESOLVED: dashboard widget is mandatory (Task 5.2), plus `notify` configd
    action for OPNsense-originated alerts.
-5. smartone-aon delivery mode: wechat-only, or dual-delivery (WhatsApp + WeChat) with per-destination
-   enable flags? Decided in the smartone repo; this bridge is agnostic.
+5. SMS bridge delivery mode: wechat-only, or dual-delivery (WhatsApp + WeChat) with per-destination
+   enable flags? Decided in the SMS bridge repo; this bridge is agnostic.
 
 ## Ecosystem survey (2026-12-15) — parity check + follow-ups
 
