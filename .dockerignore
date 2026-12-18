@@ -1,0 +1,12 @@
+.git
+.github
+target
+daemon/target
+dist
+tests
+ui
+node_modules
+.venv
+.freebsd-sysroot
+reference
+docs
